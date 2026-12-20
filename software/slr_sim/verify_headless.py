@@ -260,7 +260,7 @@ def run_scenario(
                 l0_ref = 0.195
         elif is_recovery:
             mode = SLR_MODE_RECOVERY
-            l0_ref = 0.175
+            l0_ref = 0.135
         elif scenario in ("move_cruise", "move_delay_2ms"):
             mode = SLR_MODE_MOVE
             if 0.6 <= t < 3.0:
@@ -539,7 +539,10 @@ def run_scenario(
     max_ss_ratio = max(ss_peak_ratio.values())
 
     if is_recovery:
-        max_dx_limit = 0.45 if scenario == "recovery_supine" else 0.20
+        if scenario == "recovery_supine":
+            max_dx_limit = 0.40
+        else:
+            max_dx_limit = 0.18
         passed = (
             survived
             and not nan_detected

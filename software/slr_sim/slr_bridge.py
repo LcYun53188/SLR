@@ -144,11 +144,18 @@ class SlrControllerState(ctypes.Structure):
         ("rec_hip_ref_rad", ctypes.c_double),
         ("rec_hip_vel_radps", ctypes.c_double),
         ("rec_hip_target_rad", ctypes.c_double),
+        ("rec_delta_ref_rad", ctypes.c_double),
         ("rec_wheel_l0_rad", ctypes.c_double),
         ("rec_wheel_r0_rad", ctypes.c_double),
         ("rec_ready_ticks", ctypes.c_uint16),
         ("rec_flip_side", ctypes.c_int),
         ("rec_upright_ticks", ctypes.c_uint16),
+        ("rec_blend_tau", ctypes.c_double * SLR_ACT_COUNT),
+        ("rec_l0_override_active", ctypes.c_uint8),
+        ("rec_auto_takeover", ctypes.c_uint8),
+        ("rec_auto_stable_ticks", ctypes.c_uint16),
+        ("last_user_l0_m", ctypes.c_double),
+        ("last_user_l0_valid", ctypes.c_uint8),
     ]
 
 
