@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="slr_robot">
+  <compiler angle="radian" meshdir="../meshes" autolimits="true"/>
+  <option timestep="0.001" iterations="50" solver="Newton" tolerance="1e-10" gravity="0 0 -9.81"/>
+  <default>
+    <joint damping="0.001" armature="5e-05"/>
+    <default class="visual">
+      <geom type="mesh" contype="0" conaffinity="0" group="2"/>
+    </default>
+    <default class="collision">
+      <geom group="3" rgba="0.2 0.7 0.2 0.35"/>
+    </default>
+  </default>
+  <asset>
+    <material name="mat_chassis" rgba="0.18 0.20 0.24 1" specular="0.25" shininess="0.35" reflectance="0.05"/>
+    <material name="mat_thigh_alu" rgba="0.22 0.45 0.72 1" specular="0.65" shininess="0.60" reflectance="0.15"/>
+    <material name="mat_shank_alu" rgba="0.62 0.66 0.70 1" specular="0.70" shininess="0.65" reflectance="0.18"/>
+    <material name="mat_wheel_rubber" rgba="0.10 0.10 0.11 1" specular="0.05" shininess="0.05" reflectance="0.00"/>
+    <material name="mat_crank_drive" rgba="0.86 0.44 0.12 1" specular="0.60" shininess="0.55" reflectance="0.12"/>
+    <material name="mat_lever_link" rgba="0.16 0.60 0.56 1" specular="0.55" shininess="0.50" reflectance="0.10"/>
+    <material name="mat_short_rod" rgba="0.84 0.87 0.90 1" specular="0.85" shininess="0.80" reflectance="0.25"/>
+    <material name="mat_yaw_turret" rgba="0.16 0.26 0.40 1" specular="0.35" shininess="0.40" reflectance="0.08"/>
+    <material name="mat_pitch_payload" rgba="0.74 0.20 0.22 1" specular="0.45" shininess="0.50" reflectance="0.10"/>
+    <mesh name="base_link" file="base_link.obj"/>
+    <mesh name="left_thigh" file="left_thigh.STL"/>
+    <mesh name="left_shank" file="left_shank.STL"/>
+    <mesh name="left_wheel" file="left_wheel.STL"/>
+    <mesh name="left_lever" file="left_lever.STL"/>
+    <mesh name="left_upper_short" file="left_upper_short.STL"/>
+    <mesh name="left_crank" file="left_crank.STL"/>
+    <mesh name="left_lower_short" file="left_lower_short.STL"/>
+    <mesh name="right_thigh" file="right_thigh.STL"/>
+    <mesh name="right_shank" file="right_shank.STL"/>
+    <mesh name="right_wheel" file="right_wheel.STL"/>
+    <mesh name="right_lever" file="right_lever.STL"/>
+    <mesh name="right_upper_short" file="right_upper_short.STL"/>
+    <mesh name="right_crank" file="right_crank.STL"/>
+    <mesh name="right_lower_short" file="right_lower_short.STL"/>
+    <mesh name="yaw_link" file="yaw_link.STL"/>
+    <mesh name="pitch_link" file="pitch_link.obj"/>
+  </asset>
+  <worldbody>
+    <body name="base_link" pos="0.000000 0.000000 0.141946">
+      <freejoint name="root"/>
+      <site name="imu" pos="0.051580 0.000000 0.098233" size="0.008" rgba="1 0.2 0.2 0.8"/>
+      <inertial pos="-0.002196 -0.000013 0.051829" mass="2.657946" fullinertia="9.80181446e-03 9.32830955e-03 1.41646632e-02 4.14838771e-05 -5.07662877e-04 1.34766755e-05"/>
+      <geom class="visual" mesh="base_link" material="mat_chassis"/>
+      <geom class="collision" name="base_link_col" type="box" pos="0.000000 0.000000 0.054462" size="0.099392 0.084000 0.076447"/>
+      <body name="left_thigh" pos="-0.000000 0.106467 0.082813">
+        <joint name="left_hip_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.05" armature="0.0018"/>
+        <inertial pos="-0.015779 -0.012819 -0.016437" mass="0.079535" fullinertia="1.08206671e-04 2.04767069e-04 1.00791715e-04 3.33713840e-06 -9.41750144e-05 3.62082285e-06"/>
+        <geom class="visual" mesh="left_thigh" material="mat_thigh_alu"/>
+        <geom class="collision" name="left_thigh_col" type="capsule" fromto="0.000000 -0.008867 0.000000 -0.075700 -0.008867 -0.077029" size="0.012000" friction="0.8 0.005 0.0001"/>
+        <body name="left_shank" pos="-0.075700 0.015666 -0.077029">
+          <joint name="left_knee_joint" type="hinge" axis="0.000000 1.000000 0.000000" limited="true" range="-0.7500 0.4400" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+          <inertial pos="0.065064 -0.010074 -0.091749" mass="0.140852" fullinertia="2.38987969e-04 2.67902360e-04 1.58659982e-04 -8.70807444e-06 1.03594858e-04 1.25526366e-05"/>
+          <geom class="visual" mesh="left_shank" material="mat_shank_alu"/>
+          <geom class="collision" name="left_shank_col" type="capsule" fromto="0.000000 -0.009183 0.000000 0.073269 -0.009183 -0.103734" size="0.020000" friction="0.8 0.005 0.0001"/>
+          <body name="left_wheel" pos="0.073269 0.025073 -0.103734">
+            <joint name="left_wheel_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.01" armature="0.0004"/>
+            <inertial pos="0.000000 -0.026731 0.000000" mass="0.169510" fullinertia="9.09496377e-05 1.36451700e-04 9.09490086e-05 -1.18484489e-10 -1.11574806e-10 -6.88230417e-10"/>
+            <geom class="visual" mesh="left_wheel" material="mat_wheel_rubber"/>
+            <geom class="collision" name="left_wheel_col" type="cylinder" pos="-0.000004 -0.025556 0.000002" euler="1.5707963 0 0" size="0.041997 0.013750" friction="1.2 0.005 0.0001"/>
+          </body>
+        </body>
+        <body name="left_lever" pos="-0.034345 -0.001267 -0.034948">
+          <joint name="left_lever_joint" type="hinge" axis="0.000000 1.000000 0.000000" limited="true" range="-0.7500 0.4400" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+          <inertial pos="0.009328 0.000200 -0.008154" mass="0.010397" fullinertia="6.66007756e-06 8.58694416e-06 2.10014858e-06 -4.75180659e-08 3.12665742e-06 -6.40532736e-08"/>
+          <geom class="visual" mesh="left_lever" material="mat_lever_link"/>
+          <body name="left_upper_short" pos="-0.006396 0.000200 0.035427">
+            <joint name="left_upper_short_joint" type="hinge" axis="0.000000 1.000000 0.000000"/>
+            <inertial pos="-0.021389 -0.005533 -0.020341" mass="0.004789" fullinertia="1.12410818e-06 2.18068943e-06 1.08772458e-06 -2.91419697e-09 -1.04497244e-06 2.86390563e-09"/>
+            <geom class="visual" mesh="left_upper_short" material="mat_short_rod"/>
+          </body>
+        </body>
+      </body>
+      <body name="left_crank" pos="-0.000000 0.106467 0.082813">
+        <joint name="left_crank_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.05" armature="0.0018"/>
+        <inertial pos="0.000916 -0.028503 -0.000891" mass="0.071145" fullinertia="2.54376487e-05 1.92522375e-05 2.52819585e-05 -3.40844615e-06 2.30989816e-06 3.51528447e-06"/>
+        <geom class="visual" mesh="left_crank" material="mat_crank_drive"/>
+        <body name="left_lower_short" pos="0.034086 0.006269 -0.035201">
+          <joint name="left_lower_short_joint" type="hinge" axis="0.000000 1.000000 0.000000"/>
+          <inertial pos="-0.016385 -0.012869 -0.024551" mass="0.004789" fullinertia="1.44074083e-06 2.18068943e-06 7.71091932e-07 3.31985321e-09 -9.90045919e-07 -2.38182158e-09"/>
+          <geom class="visual" mesh="left_lower_short" material="mat_short_rod"/>
+        </body>
+      </body>
+      <body name="right_thigh" pos="-0.000000 -0.103748 0.082813">
+        <joint name="right_hip_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.05" armature="0.0018"/>
+        <inertial pos="-0.015779 0.010100 -0.016437" mass="0.079535" fullinertia="1.08206671e-04 2.04767069e-04 1.00791715e-04 -3.33713840e-06 -9.41750144e-05 -3.62082285e-06"/>
+        <geom class="visual" mesh="right_thigh" material="mat_thigh_alu"/>
+        <geom class="collision" name="right_thigh_col" type="capsule" fromto="0.000000 0.006148 0.000000 -0.075700 0.006148 -0.077029" size="0.012000" friction="0.8 0.005 0.0001"/>
+        <body name="right_shank" pos="-0.075700 -0.017162 -0.077029">
+          <joint name="right_knee_joint" type="hinge" axis="0.000000 1.000000 0.000000" limited="true" range="-0.7500 0.4400" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+          <inertial pos="0.065063 0.008852 -0.091750" mass="0.140852" fullinertia="2.38988548e-04 2.67902481e-04 1.58659523e-04 6.26270383e-06 1.03594610e-04 -9.33339549e-06"/>
+          <geom class="visual" mesh="right_shank" material="mat_shank_alu"/>
+          <geom class="collision" name="right_shank_col" type="capsule" fromto="0.000000 0.007961 0.000000 0.073269 0.007961 -0.103734" size="0.020000" friction="0.8 0.005 0.0001"/>
+          <body name="right_wheel" pos="0.073269 -0.028364 -0.103734">
+            <joint name="right_wheel_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.01" armature="0.0004"/>
+            <inertial pos="-0.000000 0.028800 0.000000" mass="0.169510" fullinertia="9.09490076e-05 1.36451700e-04 9.09496366e-05 -6.88207532e-10 1.11574811e-10 1.18511959e-10"/>
+            <geom class="visual" mesh="right_wheel" material="mat_wheel_rubber"/>
+            <geom class="collision" name="right_wheel_col" type="cylinder" pos="0.000003 0.027625 -0.000002" euler="1.5707963 0 0" size="0.041997 0.013750" friction="1.2 0.005 0.0001"/>
+          </body>
+        </body>
+        <body name="right_lever" pos="-0.034345 -0.011835 -0.034948">
+          <joint name="right_lever_joint" type="hinge" axis="0.000000 1.000000 0.000000" limited="true" range="-0.7500 0.4400" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+          <inertial pos="0.009328 0.010184 -0.008154" mass="0.010397" fullinertia="6.66007756e-06 8.58694416e-06 2.10014858e-06 -4.75180659e-08 3.12665742e-06 -6.40532736e-08"/>
+          <geom class="visual" mesh="right_lever" material="mat_lever_link"/>
+          <body name="right_upper_short" pos="-0.006396 0.001685 0.035427">
+            <joint name="right_upper_short_joint" type="hinge" axis="0.000000 1.000000 0.000000"/>
+            <inertial pos="-0.021389 0.014031 -0.020341" mass="0.004789" fullinertia="1.12410818e-06 2.18068943e-06 1.08772458e-06 2.91419697e-09 -1.04497244e-06 -2.86390563e-09"/>
+            <geom class="visual" mesh="right_upper_short" material="mat_short_rod"/>
+          </body>
+        </body>
+      </body>
+      <body name="right_crank" pos="-0.000000 -0.103748 0.082813">
+        <joint name="right_crank_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.05" armature="0.0018"/>
+        <inertial pos="0.000915 0.025784 -0.000945" mass="0.071145" fullinertia="2.54376487e-05 1.92522375e-05 2.52819585e-05 3.40844615e-06 2.30989816e-06 -3.51528447e-06"/>
+        <geom class="visual" mesh="right_crank" material="mat_crank_drive"/>
+        <body name="right_lower_short" pos="0.034086 -0.012380 -0.035201">
+          <joint name="right_lower_short_joint" type="hinge" axis="0.000000 1.000000 0.000000"/>
+          <inertial pos="-0.016385 0.016261 -0.024551" mass="0.004789" fullinertia="1.44074083e-06 2.18068943e-06 7.71091932e-07 -3.31985321e-09 -9.90045919e-07 2.38182158e-09"/>
+          <geom class="visual" mesh="right_lower_short" material="mat_short_rod"/>
+        </body>
+      </body>
+      <body name="yaw_link" pos="-0.000002 0.000000 0.087949">
+        <joint name="yaw_joint" type="hinge" axis="0.000000 0.000000 1.000000" damping="0.01" armature="0.0001"/>
+        <inertial pos="-0.012595 -0.002045 0.066179" mass="0.389969" fullinertia="6.83928281e-04 1.27322253e-03 1.67330917e-03 3.69172399e-05 3.40753183e-05 1.93063575e-05"/>
+        <geom class="visual" mesh="yaw_link" material="mat_yaw_turret"/>
+        <geom class="collision" name="yaw_link_col" type="box" pos="0.013700 0.004000 0.069350" size="0.083700 0.049500 0.044999"/>
+        <body name="pitch_link" pos="0.010226 0.005302 0.091350">
+          <joint name="pitch_joint" type="hinge" axis="0.000000 1.000000 0.000000" limited="true" range="-0.6000 0.2600" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001" damping="0.005" armature="5e-05"/>
+          <site name="gimbal_imu" pos="0.000000 -0.005302 0.013500" size="0.008" rgba="0.2 0.8 1 0.8"/>
+          <inertial pos="0.024776 -0.005149 -0.006442" mass="0.136052" fullinertia="8.21495221e-05 7.91588723e-05 1.37307820e-04 -1.81269715e-06 4.49250590e-06 3.45509234e-09"/>
+          <geom class="visual" mesh="pitch_link" material="mat_pitch_payload"/>
+          <geom class="collision" name="pitch_link_col" type="box" pos="0.034179 -0.005307 -0.002631" size="0.055665 0.047245 0.021164"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <connect name="left_loop1" body1="left_lever" body2="left_lower_short" anchor="0.034038 -0.002900 -0.048191" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+    <connect name="left_loop2" body1="left_shank" body2="left_upper_short" anchor="-0.006396 -0.019833 0.035427" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+    <connect name="right_loop1" body1="right_lever" body2="right_lower_short" anchor="0.034038 0.013284 -0.048191" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+    <connect name="right_loop2" body1="right_shank" body2="right_upper_short" anchor="-0.006396 0.018611 0.035427" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+  </equality>
+  <contact>
+    <exclude body1="base_link" body2="yaw_link"/>
+    <exclude body1="yaw_link" body2="pitch_link"/>
+    <exclude body1="base_link" body2="pitch_link"/>
+  </contact>
+  <actuator>
+    <motor name="left_hip_motor" joint="left_hip_joint" ctrllimited="true" ctrlrange="-7 7"/>
+    <motor name="left_crank_motor" joint="left_crank_joint" ctrllimited="true" ctrlrange="-7 7"/>
+    <motor name="left_wheel_motor" joint="left_wheel_joint" ctrllimited="true" ctrlrange="-3 3"/>
+    <motor name="right_hip_motor" joint="right_hip_joint" ctrllimited="true" ctrlrange="-7 7"/>
+    <motor name="right_crank_motor" joint="right_crank_joint" ctrllimited="true" ctrlrange="-7 7"/>
+    <motor name="right_wheel_motor" joint="right_wheel_joint" ctrllimited="true" ctrlrange="-3 3"/>
+    <motor name="yaw_motor" joint="yaw_joint" ctrllimited="true" ctrlrange="-0.8 0.8"/>
+    <motor name="pitch_motor" joint="pitch_joint" ctrllimited="true" ctrlrange="-0.3 0.3"/>
+  </actuator>
+  <sensor>
+    <framequat name="imu_quat" objtype="site" objname="imu"/>
+    <gyro name="imu_gyro" site="imu"/>
+    <accelerometer name="imu_acc" site="imu"/>
+    <framequat name="gimbal_imu_quat" objtype="site" objname="gimbal_imu"/>
+    <gyro name="gimbal_imu_gyro" site="gimbal_imu"/>
+    <accelerometer name="gimbal_imu_acc" site="gimbal_imu"/>
+    <jointpos name="left_hip_joint_pos" joint="left_hip_joint"/>
+    <jointvel name="left_hip_joint_vel" joint="left_hip_joint"/>
+    <jointpos name="left_crank_joint_pos" joint="left_crank_joint"/>
+    <jointvel name="left_crank_joint_vel" joint="left_crank_joint"/>
+    <jointpos name="left_wheel_joint_pos" joint="left_wheel_joint"/>
+    <jointvel name="left_wheel_joint_vel" joint="left_wheel_joint"/>
+    <jointpos name="right_hip_joint_pos" joint="right_hip_joint"/>
+    <jointvel name="right_hip_joint_vel" joint="right_hip_joint"/>
+    <jointpos name="right_crank_joint_pos" joint="right_crank_joint"/>
+    <jointvel name="right_crank_joint_vel" joint="right_crank_joint"/>
+    <jointpos name="right_wheel_joint_pos" joint="right_wheel_joint"/>
+    <jointvel name="right_wheel_joint_vel" joint="right_wheel_joint"/>
+    <jointpos name="yaw_joint_pos" joint="yaw_joint"/>
+    <jointvel name="yaw_joint_vel" joint="yaw_joint"/>
+    <jointpos name="pitch_joint_pos" joint="pitch_joint"/>
+    <jointvel name="pitch_joint_vel" joint="pitch_joint"/>
+  </sensor>
+  <keyframe>
+    <key name="home" qpos="0.000000 0.000000 0.141946 1.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000"/>
+  </keyframe>
+</mujoco>
