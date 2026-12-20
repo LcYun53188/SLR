@@ -23,7 +23,8 @@ software/slr_sim/results/*.json
 software/slr_sim/results/*.csv
 
 # Raw CAD models & intermediate un-decimated meshes (distributed via GitHub Releases)
-cad/
+cad/*
+!cad/README.md
 software/slr_description/meshes_raw/
 release_assets/
 
