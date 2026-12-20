@@ -1,0 +1,33 @@
+# Build artifacts
+build/
+out/
+*.o
+*.obj
+!software/slr_description/meshes/*.obj
+*.exe
+*.dll
+*.lib
+*.a
+*.so
+*.mjb
+
+# Python / venv
+__pycache__/
+*.py[cod]
+.venv/
+software/slr_sim/.venv/
+
+# Simulation verification outputs (keep folder)
+software/slr_sim/results/*.png
+software/slr_sim/results/*.json
+software/slr_sim/results/*.csv
+
+# Raw CAD models & intermediate un-decimated meshes (distributed via GitHub Releases)
+cad/
+software/slr_description/meshes_raw/
+release_assets/
+
+# SolidWorks lock / temp files
+~$*
+*.SLDASM.bak
+*.SLDPRT.bak
