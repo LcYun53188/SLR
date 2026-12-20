@@ -18,10 +18,82 @@
         <color rgba="0.18 0.20 0.24 1"/>
       </material>
     </visual>
-    <collision>
-      <origin xyz="0.000000 0.000000 0.054462" rpy="0 0 0"/>
+    <visual>
+      <origin xyz="0.095340 0.045500 0.002330" rpy="1.5707963 0 0"/>
       <geometry>
-        <box size="0.198784 0.222700 0.152894"/>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
+    <visual>
+      <origin xyz="0.095340 -0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
+    <visual>
+      <origin xyz="-0.095340 0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
+    <visual>
+      <origin xyz="-0.095340 -0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.000000 0.000000 0.065454" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.198784 0.168000 0.130909"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.000000 0.046000 -0.012000" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.010000" length="0.022000"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.000000 -0.046000 -0.012000" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.010000" length="0.022000"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.095340 0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.095340 -0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.095340 0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.095340 -0.045500 0.002330" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.005000"/>
       </geometry>
     </collision>
   </link>
@@ -62,10 +134,25 @@
         <color rgba="0.62 0.66 0.70 1"/>
       </material>
     </visual>
+    <visual>
+      <origin xyz="-0.014894 -0.010733 0.010687" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.007000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
     <collision>
       <origin xyz="0.042679 -0.009183 -0.047163" rpy="0 0 0"/>
       <geometry>
         <box size="0.125146 0.037900 0.177142"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.014894 -0.010733 0.010687" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.007000"/>
       </geometry>
     </collision>
   </link>
@@ -216,10 +303,25 @@
         <color rgba="0.62 0.66 0.70 1"/>
       </material>
     </visual>
+    <visual>
+      <origin xyz="-0.014894 0.009511 0.010687" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.007000"/>
+      </geometry>
+      <material name="mat_wheel_rubber">
+        <color rgba="0.10 0.10 0.11 1"/>
+      </material>
+    </visual>
     <collision>
       <origin xyz="0.042679 0.007961 -0.047163" rpy="0 0 0"/>
       <geometry>
         <box size="0.125146 0.037900 0.177142"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.014894 0.009511 0.010687" rpy="1.5707963 0 0"/>
+      <geometry>
+        <cylinder radius="0.009000" length="0.007000"/>
       </geometry>
     </collision>
   </link>

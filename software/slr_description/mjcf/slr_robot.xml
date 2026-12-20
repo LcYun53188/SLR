@@ -45,7 +45,17 @@
       <site name="imu" pos="0.051580 0.000000 0.098233" size="0.008" rgba="1 0.2 0.2 0.8"/>
       <inertial pos="-0.002196 -0.000013 0.051829" mass="2.657946" fullinertia="9.80181446e-03 9.32830955e-03 1.41646632e-02 4.14838771e-05 -5.07662877e-04 1.34766755e-05"/>
       <geom class="visual" mesh="base_link" material="mat_chassis"/>
-      <geom class="collision" name="base_link_col" type="box" pos="0.000000 0.000000 0.054462" size="0.099392 0.084000 0.076447"/>
+      <geom class="collision" name="base_link_col" type="box" pos="0.000000 0.000000 0.065454" size="0.099392 0.084000 0.065454"/>
+      <geom class="collision" name="mid_guide_wheel_left_col" type="cylinder" pos="0.000000 0.046000 -0.012000" euler="1.5707963 0 0" size="0.010000 0.011000" friction="0.05 0.002 0.0001"/>
+      <geom class="collision" name="mid_guide_wheel_right_col" type="cylinder" pos="0.000000 -0.046000 -0.012000" euler="1.5707963 0 0" size="0.010000 0.011000" friction="0.05 0.002 0.0001"/>
+      <geom class="visual" name="front_left_guide_wheel_vis" type="cylinder" pos="0.095340 0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" material="mat_wheel_rubber"/>
+      <geom class="collision" name="front_left_guide_wheel_col" type="cylinder" pos="0.095340 0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" friction="0.05 0.002 0.0001"/>
+      <geom class="visual" name="front_right_guide_wheel_vis" type="cylinder" pos="0.095340 -0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" material="mat_wheel_rubber"/>
+      <geom class="collision" name="front_right_guide_wheel_col" type="cylinder" pos="0.095340 -0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" friction="0.05 0.002 0.0001"/>
+      <geom class="visual" name="rear_left_guide_wheel_vis" type="cylinder" pos="-0.095340 0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" material="mat_wheel_rubber"/>
+      <geom class="collision" name="rear_left_guide_wheel_col" type="cylinder" pos="-0.095340 0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" friction="0.05 0.002 0.0001"/>
+      <geom class="visual" name="rear_right_guide_wheel_vis" type="cylinder" pos="-0.095340 -0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" material="mat_wheel_rubber"/>
+      <geom class="collision" name="rear_right_guide_wheel_col" type="cylinder" pos="-0.095340 -0.045500 0.002330" euler="1.5707963 0 0" size="0.009000 0.002500" friction="0.05 0.002 0.0001"/>
       <body name="left_thigh" pos="-0.000000 0.106467 0.082813">
         <joint name="left_hip_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.05" armature="0.0018"/>
         <inertial pos="-0.015779 -0.012819 -0.016437" mass="0.079535" fullinertia="1.08206671e-04 2.04767069e-04 1.00791715e-04 3.33713840e-06 -9.41750144e-05 3.62082285e-06"/>
@@ -56,6 +66,8 @@
           <inertial pos="0.065064 -0.010074 -0.091749" mass="0.140852" fullinertia="2.38987969e-04 2.67902360e-04 1.58659982e-04 -8.70807444e-06 1.03594858e-04 1.25526366e-05"/>
           <geom class="visual" mesh="left_shank" material="mat_shank_alu"/>
           <geom class="collision" name="left_shank_col" type="capsule" fromto="0.000000 -0.009183 0.000000 0.073269 -0.009183 -0.103734" size="0.020000" friction="0.8 0.005 0.0001"/>
+          <geom class="visual" name="left_knee_guide_wheel_vis" type="cylinder" pos="-0.014894 -0.010733 0.010687" euler="1.5707963 0 0" size="0.009000 0.003500" material="mat_wheel_rubber"/>
+          <geom class="collision" name="left_knee_guide_wheel_col" type="cylinder" pos="-0.014894 -0.010733 0.010687" euler="1.5707963 0 0" size="0.009000 0.003500" friction="0.05 0.002 0.0001"/>
           <body name="left_wheel" pos="0.073269 0.025073 -0.103734">
             <joint name="left_wheel_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.01" armature="0.0004"/>
             <inertial pos="0.000000 -0.026731 0.000000" mass="0.169510" fullinertia="9.09496377e-05 1.36451700e-04 9.09490086e-05 -1.18484489e-10 -1.11574806e-10 -6.88230417e-10"/>
@@ -94,6 +106,8 @@
           <inertial pos="0.065063 0.008852 -0.091750" mass="0.140852" fullinertia="2.38988548e-04 2.67902481e-04 1.58659523e-04 6.26270383e-06 1.03594610e-04 -9.33339549e-06"/>
           <geom class="visual" mesh="right_shank" material="mat_shank_alu"/>
           <geom class="collision" name="right_shank_col" type="capsule" fromto="0.000000 0.007961 0.000000 0.073269 0.007961 -0.103734" size="0.020000" friction="0.8 0.005 0.0001"/>
+          <geom class="visual" name="right_knee_guide_wheel_vis" type="cylinder" pos="-0.014894 0.009511 0.010687" euler="1.5707963 0 0" size="0.009000 0.003500" material="mat_wheel_rubber"/>
+          <geom class="collision" name="right_knee_guide_wheel_col" type="cylinder" pos="-0.014894 0.009511 0.010687" euler="1.5707963 0 0" size="0.009000 0.003500" friction="0.05 0.002 0.0001"/>
           <body name="right_wheel" pos="0.073269 -0.028364 -0.103734">
             <joint name="right_wheel_joint" type="hinge" axis="0.000000 1.000000 0.000000" damping="0.01" armature="0.0004"/>
             <inertial pos="-0.000000 0.028800 0.000000" mass="0.169510" fullinertia="9.09490076e-05 1.36451700e-04 9.09496366e-05 -6.88207532e-10 1.11574811e-10 1.18511959e-10"/>

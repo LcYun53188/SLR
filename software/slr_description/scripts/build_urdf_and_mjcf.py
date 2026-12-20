@@ -71,6 +71,32 @@ JOINT_DYNAMICS = {
 }
 PASSIVE_JOINT_DYNAMICS = (0.001, 0.00005)
 
+# Chassis bottom guide wheels (fixed low-friction cylinders in base_link frame):
+# (name, pos_xyz [m], radius [m], width [m], add_visual)
+# - Middle pair: D=20 mm (r=10 mm), W=22 mm, center at x=0, y=±46 mm, z=-12.00 mm (14.33 mm below corner wheels)
+#   (visual geometry already exists in base_link.obj via 导轮包胶-1/-3)
+# - Corner 4 wheels (front/rear, left/right): D=18 mm (r=9 mm), W=5 mm,
+#   mounted in ear bracket holes at x=±95.34 mm, y=±45.5 mm, z=+2.33 mm
+#   (missing from base_link.obj because CAD bearings were suppressed; visual cylinders added here)
+GUIDE_WHEEL_FRICTION = "0.05 0.002 0.0001"
+CHASSIS_GUIDE_WHEELS = [
+    ("mid_guide_wheel_left",   ( 0.000000,  0.046000, -0.012000), 0.010000, 0.022000, False),
+    ("mid_guide_wheel_right",  ( 0.000000, -0.046000, -0.012000), 0.010000, 0.022000, False),
+    ("front_left_guide_wheel", ( 0.095340,  0.045500,  0.002330), 0.009000, 0.005000, True),
+    ("front_right_guide_wheel",( 0.095340, -0.045500,  0.002330), 0.009000, 0.005000, True),
+    ("rear_left_guide_wheel",  (-0.095340,  0.045500,  0.002330), 0.009000, 0.005000, True),
+    ("rear_right_guide_wheel", (-0.095340, -0.045500,  0.002330), 0.009000, 0.005000, True),
+]
+
+# Shank knee-corner guide wheels (fixed low-friction cylinders in left_shank / right_shank frame):
+# Mounted on the outer side of the 5 mm shank plate (base |Y| in [107.9, 114.9] mm, center |Y|=111.4 mm)
+# through the remaining D=5.2 mm hole at shank-local (x=-14.894 mm, z=+10.687 mm);
+# D=18 mm (r=9 mm), W=7 mm (missing from shank STL because CAD bearing was suppressed).
+SHANK_GUIDE_WHEELS = {
+    "left_shank":  ("left_knee_guide_wheel",  (-0.014894, -0.010733, 0.010687), 0.009000, 0.007000),
+    "right_shank": ("right_knee_guide_wheel", (-0.014894,  0.009511, 0.010687), 0.009000, 0.007000),
+}
+
 # Material & function-based color palette:
 # (material_name, rgba, specular, shininess, reflectance)
 MATERIALS = {
@@ -161,22 +187,64 @@ def build_urdf(data):
         mat = ET.SubElement(vis, "material", name=mat_name)
         ET.SubElement(mat, "color", rgba=rgba)
 
-        # Collision (primitive cylinder for wheels, box for other links)
-        col = ET.SubElement(lk, "collision")
+        if lname == "base_link":
+            gw_mat_name, gw_rgba, _, _, _ = MATERIALS["wheel"]
+            for gw_name, gw_pos, gw_r, gw_w, add_vis in CHASSIS_GUIDE_WHEELS:
+                if add_vis:
+                    gvis = ET.SubElement(lk, "visual")
+                    ET.SubElement(gvis, "origin", xyz=fmt_vec(gw_pos), rpy="1.5707963 0 0")
+                    gg = ET.SubElement(gvis, "geometry")
+                    ET.SubElement(gg, "cylinder", radius=f"{gw_r:.6f}", length=f"{gw_w:.6f}")
+                    gmat = ET.SubElement(gvis, "material", name=gw_mat_name)
+                    ET.SubElement(gmat, "color", rgba=gw_rgba)
+        elif lname in SHANK_GUIDE_WHEELS:
+            gw_mat_name, gw_rgba, _, _, _ = MATERIALS["wheel"]
+            _, gw_pos, gw_r, gw_w = SHANK_GUIDE_WHEELS[lname]
+            gvis = ET.SubElement(lk, "visual")
+            ET.SubElement(gvis, "origin", xyz=fmt_vec(gw_pos), rpy="1.5707963 0 0")
+            gg = ET.SubElement(gvis, "geometry")
+            ET.SubElement(gg, "cylinder", radius=f"{gw_r:.6f}", length=f"{gw_w:.6f}")
+            gmat = ET.SubElement(gvis, "material", name=gw_mat_name)
+            ET.SubElement(gmat, "color", rgba=gw_rgba)
+
+        # Collision (primitive cylinder for wheels, box + guide wheels for base_link, box for other links)
         vmin = np.array(info["stl_info"]["vmin"], dtype=float)
         vmax = np.array(info["stl_info"]["vmax"], dtype=float)
         center = 0.5 * (vmin + vmax)
         size = np.maximum(vmax - vmin, 0.005)
         if "wheel" in lname:
+            col = ET.SubElement(lk, "collision")
             radius = 0.25 * (size[0] + size[2])
             width = size[1]
             ET.SubElement(col, "origin", xyz=fmt_vec(center), rpy="1.5707963 0 0")
             cg = ET.SubElement(col, "geometry")
             ET.SubElement(cg, "cylinder", radius=f"{radius:.6f}", length=f"{width:.6f}")
+        elif lname == "base_link":
+            # Main chassis box clipped at z >= 0.0 so bottom support is governed by the 6 guide wheels
+            main_vmin = np.array([vmin[0], max(vmin[1], -0.084), 0.0], dtype=float)
+            main_vmax = np.array([vmax[0], min(vmax[1],  0.084), vmax[2]], dtype=float)
+            main_center = 0.5 * (main_vmin + main_vmax)
+            main_size = np.maximum(main_vmax - main_vmin, 0.005)
+            col = ET.SubElement(lk, "collision")
+            ET.SubElement(col, "origin", xyz=fmt_vec(main_center), rpy="0 0 0")
+            cg = ET.SubElement(col, "geometry")
+            ET.SubElement(cg, "box", size=fmt_vec(main_size))
+            for gw_name, gw_pos, gw_r, gw_w, _ in CHASSIS_GUIDE_WHEELS:
+                gcol = ET.SubElement(lk, "collision")
+                ET.SubElement(gcol, "origin", xyz=fmt_vec(gw_pos), rpy="1.5707963 0 0")
+                gcg = ET.SubElement(gcol, "geometry")
+                ET.SubElement(gcg, "cylinder", radius=f"{gw_r:.6f}", length=f"{gw_w:.6f}")
         else:
+            col = ET.SubElement(lk, "collision")
             ET.SubElement(col, "origin", xyz=fmt_vec(center), rpy="0 0 0")
             cg = ET.SubElement(col, "geometry")
             ET.SubElement(cg, "box", size=fmt_vec(size))
+            if lname in SHANK_GUIDE_WHEELS:
+                _, gw_pos, gw_r, gw_w = SHANK_GUIDE_WHEELS[lname]
+                gcol = ET.SubElement(lk, "collision")
+                ET.SubElement(gcol, "origin", xyz=fmt_vec(gw_pos), rpy="1.5707963 0 0")
+                gcg = ET.SubElement(gcol, "geometry")
+                ET.SubElement(gcg, "cylinder", radius=f"{gw_r:.6f}", length=f"{gw_w:.6f}")
 
     # Add all joints
     motor_by_joint = {jname: (effort, vel) for _, jname, _, effort, vel in MOTORS}
@@ -369,11 +437,46 @@ def build_mjcf(data):
                     "friction": "0.8 0.005 0.0001",
                 },
             )
+            gw_name, gw_pos, gw_r, gw_w = SHANK_GUIDE_WHEELS[lname]
+            half_w = 0.5 * gw_w
+            gw_mat_name = MATERIALS["wheel"][0]
+            ET.SubElement(
+                body,
+                "geom",
+                **{
+                    "class": "visual",
+                    "name": f"{gw_name}_vis",
+                    "type": "cylinder",
+                    "pos": fmt_vec(gw_pos),
+                    "euler": "1.5707963 0 0",
+                    "size": f"{gw_r:.6f} {half_w:.6f}",
+                    "material": gw_mat_name,
+                },
+            )
+            ET.SubElement(
+                body,
+                "geom",
+                **{
+                    "class": "collision",
+                    "name": f"{gw_name}_col",
+                    "type": "cylinder",
+                    "pos": fmt_vec(gw_pos),
+                    "euler": "1.5707963 0 0",
+                    "size": f"{gw_r:.6f} {half_w:.6f}",
+                    "friction": GUIDE_WHEEL_FRICTION,
+                },
+            )
         elif lname in ("base_link", "yaw_link", "pitch_link"):
+            box_center = center.copy()
             box_half = half_size.copy()
             if lname == "base_link":
-                # Keep chassis collision hull within main body (|Y| <= 84 mm) so it does not swallow leg linkages
+                # Keep chassis collision hull within main body (|Y| <= 84 mm) and above main bottom plate (Z >= 0)
+                # so ground contact when legs are unpowered is accurately governed by the 6 bottom guide wheels.
                 box_half[1] = min(box_half[1], 0.084)
+                z_min_main = 0.0
+                z_max_main = float(vmax[2])
+                box_center[2] = 0.5 * (z_min_main + z_max_main)
+                box_half[2] = 0.5 * (z_max_main - z_min_main)
             ET.SubElement(
                 body,
                 "geom",
@@ -381,10 +484,41 @@ def build_mjcf(data):
                     "class": "collision",
                     "name": f"{lname}_col",
                     "type": "box",
-                    "pos": fmt_vec(center),
+                    "pos": fmt_vec(box_center),
                     "size": fmt_vec(box_half),
                 },
             )
+            if lname == "base_link":
+                gw_mat_name = MATERIALS["wheel"][0]
+                for gw_name, gw_pos, gw_r, gw_w, add_vis in CHASSIS_GUIDE_WHEELS:
+                    half_w = 0.5 * gw_w
+                    if add_vis:
+                        ET.SubElement(
+                            body,
+                            "geom",
+                            **{
+                                "class": "visual",
+                                "name": f"{gw_name}_vis",
+                                "type": "cylinder",
+                                "pos": fmt_vec(gw_pos),
+                                "euler": "1.5707963 0 0",
+                                "size": f"{gw_r:.6f} {half_w:.6f}",
+                                "material": gw_mat_name,
+                            },
+                        )
+                    ET.SubElement(
+                        body,
+                        "geom",
+                        **{
+                            "class": "collision",
+                            "name": f"{gw_name}_col",
+                            "type": "cylinder",
+                            "pos": fmt_vec(gw_pos),
+                            "euler": "1.5707963 0 0",
+                            "size": f"{gw_r:.6f} {half_w:.6f}",
+                            "friction": GUIDE_WHEEL_FRICTION,
+                        },
+                    )
 
         for ch in children_map.get(lname, []):
             add_body(body, ch, is_root=False)
