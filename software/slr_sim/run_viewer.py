@@ -9,6 +9,8 @@ CAN delay injection, and live telemetry.
 from __future__ import annotations
 
 import argparse
+import csv
+import datetime
 import math
 import os
 import shutil
@@ -164,9 +166,10 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
     base_id = model.body("base_link").id
 
     init_mode = SLR_MODE_RECOVERY if (args.init_pose.startswith("prone_") or args.init_pose == "supine") else SLR_MODE_STAND
+    init_l0 = 0.135 if init_mode == SLR_MODE_RECOVERY else float(np.clip(args.leg_length, 0.135, 0.200))
     panel_state = SlrPanelState(
         target_mode=init_mode,
-        target_l0_m=float(np.clip(args.leg_length, 0.135, 0.200)),
+        target_l0_m=init_l0,
         demo_cycle=bool(args.demo_cycle),
         delay_ms=int(args.delay_ms),
         reset_pose=args.init_pose,
@@ -209,119 +212,214 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
         prev_time = float(data.time)
         next_sync = time.perf_counter()
 
-        while handle.is_running():
-            # Read user commands from custom side panel
-            with panel_state.lock:
-                reset_req = panel_state.reset_requested
-                reset_pose = panel_state.reset_pose
-                panel_state.reset_requested = False
-                target_mode = panel_state.target_mode
-                target_vx = panel_state.target_vx_mps
-                target_wz = panel_state.target_yaw_rate_radps
-                target_l0 = panel_state.target_l0_m
-                target_roll = panel_state.target_roll_rad
-                target_gyaw = panel_state.target_gimbal_yaw_rad
-                target_gpitch = panel_state.target_gimbal_pitch_rad
-                gimbal_world_frame = panel_state.gimbal_world_frame
-                demo_cycle = panel_state.demo_cycle
-                delay_ms = panel_state.delay_ms
-                push_force = panel_state.push_force_n
-                push_sign = panel_state.push_sign
-                if panel_state.push_steps_remaining > 0:
-                    panel_state.push_steps_remaining -= 1
-                    apply_push = True
-                else:
-                    apply_push = False
+        rec_fh = None
+        rec_writer = None
+        rec_path: Path | None = None
+        rec_count = 0
+        results_dir = Path(__file__).resolve().parent / "results"
+        csv_header = [
+            "t_s", "target_mode", "active_mode", "rec_phase", "fault_flags",
+            "base_x", "base_y", "base_z", "yaw", "pitch", "roll", "r33", "r32",
+            "gx", "gy", "gz", "ax", "ay", "az",
+            "l0_l", "l0_r", "phi0_l", "phi0_r",
+            "q_lh", "q_lc", "q_lw", "q_rh", "q_rc", "q_rw", "q_yaw", "q_pit",
+            "dq_lh", "dq_lc", "dq_lw", "dq_rh", "dq_rc", "dq_rw", "dq_yaw", "dq_pit",
+            "tau_lh", "tau_lc", "tau_lw", "tau_rh", "tau_rc", "tau_rw", "tau_yaw", "tau_pit",
+            "ncon",
+        ]
 
-            # Detect reset triggered from either our panel or MuJoCo Studio toolbar
-            if reset_req or float(data.time) < prev_time - 1e-6:
-                if reset_pose == "prone_rear":
-                    init_prone_pose(model, data, hip_angle_rad=1.45, settle_s=0.25)
-                elif reset_pose == "prone_front":
-                    init_prone_pose(model, data, hip_angle_rad=-1.25, settle_s=0.25)
-                elif reset_pose == "supine":
-                    init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
-                else:
-                    mujoco.mj_resetDataKeyframe(model, data, 0)
-                    mujoco.mj_forward(model, data)
-                bridge.reset()
-                x_start = float(data.qpos[0])
-                step_idx = 0
-            prev_time = float(data.time)
-
-            bridge.set_delay_steps(delay_ms)
-
-            t = float(data.time)
-            cur_l0 = target_l0
-            data.xfrc_applied[base_id, :] = 0.0
-            if demo_cycle:
-                phase = t % 9.0
-                if phase < 3.0:
-                    cur_l0 = 0.175
-                elif phase < 6.0:
-                    cur_l0 = 0.145
-                else:
-                    cur_l0 = 0.195
-                if 2.0 <= phase < 2.1:
-                    data.xfrc_applied[base_id, 0] = push_force
-            elif apply_push:
-                data.xfrc_applied[base_id, 0] = push_sign * push_force
-
-            sensor = bridge.pack_sensor_frame(model, data)
-            ucmd = SlrUserCommand()
-            ucmd.target_mode = target_mode
-            ucmd.target_vx_mps = target_vx
-            ucmd.target_yaw_rate_radps = target_wz
-            ucmd.target_leg_length_m = cur_l0
-            ucmd.target_roll_rad = target_roll
-            ucmd.target_gimbal_yaw_rad = target_gyaw
-            ucmd.target_gimbal_pitch_rad = target_gpitch
-            ucmd.gimbal_world_frame = 1 if gimbal_world_frame else 0
-
-            applied_tau, raw_cmd = bridge.step(sensor, ucmd)
-            data.ctrl[:] = applied_tau
-            mujoco.mj_step(model, data)
-            step_idx += 1
-
-            # Sync state & telemetry to MuJoCo Studio at ~60 Hz
-            if step_idx % 16 == 0:
-                yaw, pitch, roll = quat_wxyz_to_euler_zyx(data.qpos[3:7])
-                kin_l = bridge.leg_fk(sensor.joint_pos[0], sensor.joint_pos[1])
-                kin_r = bridge.leg_fk(sensor.joint_pos[3], sensor.joint_pos[4])
-                hip_crank_sat = float(np.max(np.abs(applied_tau[[0, 1, 3, 4]]) / TORQUE_LIMITS_NM[[0, 1, 3, 4]]))
-                wheel_sat = float(np.max(np.abs(applied_tau[[2, 5]]) / TORQUE_LIMITS_NM[[2, 5]]))
-                loop_res = max_loop_residual_mm(model, data)
-
+        try:
+            while handle.is_running():
+                # Read user commands from custom side panel
                 with panel_state.lock:
-                    panel_state.sim_time_s = float(data.time)
-                    panel_state.active_mode = int(raw_cmd.active_mode)
-                    panel_state.rec_phase = int(bridge.state.rec_phase)
-                    panel_state.fault_flags = int(raw_cmd.fault_flags)
-                    panel_state.pitch_rad = pitch
-                    panel_state.roll_rad = roll
-                    panel_state.yaw_rad = yaw
-                    gy_w, gp_w, _ = quat_wxyz_to_euler_zyx(sensor.gimbal_imu_quat)
-                    panel_state.gimbal_yaw_world_rad = gy_w
-                    panel_state.gimbal_pitch_world_rad = gp_w
-                    panel_state.dx_start_mm = (float(data.qpos[0]) - x_start) * 1000.0
-                    panel_state.vx_est_mps = float(bridge.state.est.vx_est_mps)
-                    panel_state.fn_left_n = float(bridge.state.est.fn_left_n)
-                    panel_state.fn_right_n = float(bridge.state.est.fn_right_n)
-                    panel_state.airborne = bool(bridge.state.est.airborne)
-                    panel_state.l0_left_mm = kin_l.l0_m * 1000.0
-                    panel_state.l0_right_mm = kin_r.l0_m * 1000.0
-                    panel_state.hip_crank_sat = hip_crank_sat
-                    panel_state.wheel_sat = wheel_sat
-                    panel_state.max_loop_res_mm = loop_res
+                    reset_req = panel_state.reset_requested
+                    reset_pose = panel_state.reset_pose
+                    panel_state.reset_requested = False
+                    target_mode = panel_state.target_mode
+                    target_vx = panel_state.target_vx_mps
+                    target_wz = panel_state.target_yaw_rate_radps
+                    target_l0 = panel_state.target_l0_m
+                    target_roll = panel_state.target_roll_rad
+                    target_gyaw = panel_state.target_gimbal_yaw_rad
+                    target_gpitch = panel_state.target_gimbal_pitch_rad
+                    gimbal_world_frame = panel_state.gimbal_world_frame
+                    demo_cycle = panel_state.demo_cycle
+                    delay_ms = panel_state.delay_ms
+                    push_force = panel_state.push_force_n
+                    push_sign = panel_state.push_sign
+                    want_rec = panel_state.recording
+                    if panel_state.push_steps_remaining > 0:
+                        panel_state.push_steps_remaining -= 1
+                        apply_push = True
+                    else:
+                        apply_push = False
 
-                handle.sync()
+                # Handle CSV recording start / stop transitions
+                if want_rec and rec_fh is None:
+                    results_dir.mkdir(parents=True, exist_ok=True)
+                    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    rec_path = results_dir / f"telemetry_{ts}.csv"
+                    rec_fh = open(rec_path, "w", newline="", encoding="utf-8")
+                    rec_writer = csv.writer(rec_fh)
+                    rec_writer.writerow(csv_header)
+                    rec_count = 0
+                    print(f" [REC] Started recording 1000 Hz telemetry -> {rec_path}")
+                elif not want_rec and rec_fh is not None:
+                    rec_fh.flush()
+                    rec_fh.close()
+                    rec_fh = None
+                    rec_writer = None
+                    saved_name = rec_path.name if rec_path is not None else ""
+                    print(f" [REC] Saved {rec_count} samples -> {rec_path}")
+                    with panel_state.lock:
+                        panel_state.rec_last_file = saved_name
 
-            next_sync += dt
-            sleep_s = next_sync - time.perf_counter()
-            if sleep_s > 0.0:
-                time.sleep(sleep_s)
-            elif sleep_s < -0.05:
-                next_sync = time.perf_counter()
+                # Detect reset triggered from either our panel or MuJoCo Studio toolbar
+                if reset_req or float(data.time) < prev_time - 1e-6:
+                    if reset_pose == "prone_rear":
+                        init_prone_pose(model, data, hip_angle_rad=1.45, settle_s=0.25)
+                    elif reset_pose == "prone_front":
+                        init_prone_pose(model, data, hip_angle_rad=-1.25, settle_s=0.25)
+                    elif reset_pose == "supine":
+                        init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
+                    else:
+                        mujoco.mj_resetDataKeyframe(model, data, 0)
+                        mujoco.mj_forward(model, data)
+                    bridge.reset()
+                    x_start = float(data.qpos[0])
+                    step_idx = 0
+                prev_time = float(data.time)
+
+                bridge.set_delay_steps(delay_ms)
+
+                t = float(data.time)
+                cur_l0 = target_l0
+                data.xfrc_applied[base_id, :] = 0.0
+                if demo_cycle:
+                    phase = t % 9.0
+                    if phase < 3.0:
+                        cur_l0 = 0.175
+                    elif phase < 6.0:
+                        cur_l0 = 0.145
+                    else:
+                        cur_l0 = 0.195
+                    if 2.0 <= phase < 2.1:
+                        data.xfrc_applied[base_id, 0] = push_force
+                elif apply_push:
+                    data.xfrc_applied[base_id, 0] = push_sign * push_force
+
+                sensor = bridge.pack_sensor_frame(model, data)
+                ucmd = SlrUserCommand()
+                ucmd.target_mode = target_mode
+                ucmd.target_vx_mps = target_vx
+                ucmd.target_yaw_rate_radps = target_wz
+                ucmd.target_leg_length_m = cur_l0
+                ucmd.target_roll_rad = target_roll
+                ucmd.target_gimbal_yaw_rad = target_gyaw
+                ucmd.target_gimbal_pitch_rad = target_gpitch
+                ucmd.gimbal_world_frame = 1 if gimbal_world_frame else 0
+
+                applied_tau, raw_cmd = bridge.step(sensor, ucmd)
+                data.ctrl[:] = applied_tau
+                mujoco.mj_step(model, data)
+                step_idx += 1
+
+                if rec_writer is not None:
+                    yaw_r, pitch_r, roll_r = quat_wxyz_to_euler_zyx(data.qpos[3:7])
+                    qw, qx, qy, qz = (
+                        float(data.qpos[3]),
+                        float(data.qpos[4]),
+                        float(data.qpos[5]),
+                        float(data.qpos[6]),
+                    )
+                    r33 = 1.0 - 2.0 * (qx * qx + qy * qy)
+                    r32 = 2.0 * (qy * qz + qw * qx)
+                    kl_r = bridge.leg_fk(sensor.joint_pos[0], sensor.joint_pos[1])
+                    kr_r = bridge.leg_fk(sensor.joint_pos[3], sensor.joint_pos[4])
+                    rec_writer.writerow([
+                        f"{float(data.time):.6f}",
+                        int(target_mode),
+                        int(raw_cmd.active_mode),
+                        int(bridge.state.rec_phase),
+                        int(raw_cmd.fault_flags),
+                        f"{float(data.qpos[0]):.6f}",
+                        f"{float(data.qpos[1]):.6f}",
+                        f"{float(data.qpos[2]):.6f}",
+                        f"{yaw_r:.6f}",
+                        f"{pitch_r:.6f}",
+                        f"{roll_r:.6f}",
+                        f"{r33:.6f}",
+                        f"{r32:.6f}",
+                        f"{float(sensor.imu_gyro[0]):.6f}",
+                        f"{float(sensor.imu_gyro[1]):.6f}",
+                        f"{float(sensor.imu_gyro[2]):.6f}",
+                        f"{float(sensor.imu_acc[0]):.6f}",
+                        f"{float(sensor.imu_acc[1]):.6f}",
+                        f"{float(sensor.imu_acc[2]):.6f}",
+                        f"{kl_r.l0_m:.6f}",
+                        f"{kr_r.l0_m:.6f}",
+                        f"{kl_r.phi0_rad:.6f}",
+                        f"{kr_r.phi0_rad:.6f}",
+                        *[f"{float(sensor.joint_pos[j]):.6f}" for j in range(8)],
+                        *[f"{float(sensor.joint_vel[j]):.6f}" for j in range(8)],
+                        *[f"{float(applied_tau[j]):.6f}" for j in range(8)],
+                        int(data.ncon),
+                    ])
+                    rec_count += 1
+
+                # Sync state & telemetry to MuJoCo Studio at ~60 Hz
+                if step_idx % 16 == 0:
+                    yaw, pitch, roll = quat_wxyz_to_euler_zyx(data.qpos[3:7])
+                    kin_l = bridge.leg_fk(sensor.joint_pos[0], sensor.joint_pos[1])
+                    kin_r = bridge.leg_fk(sensor.joint_pos[3], sensor.joint_pos[4])
+                    hip_crank_sat = float(np.max(np.abs(applied_tau[[0, 1, 3, 4]]) / TORQUE_LIMITS_NM[[0, 1, 3, 4]]))
+                    wheel_sat = float(np.max(np.abs(applied_tau[[2, 5]]) / TORQUE_LIMITS_NM[[2, 5]]))
+                    loop_res = max_loop_residual_mm(model, data)
+
+                    with panel_state.lock:
+                        panel_state.sim_time_s = float(data.time)
+                        panel_state.active_mode = int(raw_cmd.active_mode)
+                        panel_state.rec_phase = int(bridge.state.rec_phase)
+                        gy_w, gp_w, _ = quat_wxyz_to_euler_zyx(sensor.gimbal_imu_quat)
+                        if panel_state.active_mode == SLR_MODE_RECOVERY:
+                            panel_state.target_l0_m = 0.135
+                            if panel_state.gimbal_world_frame:
+                                panel_state.target_gimbal_yaw_rad = yaw
+                                panel_state.target_gimbal_pitch_rad = 0.0
+                            else:
+                                panel_state.target_gimbal_yaw_rad = 0.0
+                                panel_state.target_gimbal_pitch_rad = 0.0
+                        panel_state.fault_flags = int(raw_cmd.fault_flags)
+                        panel_state.pitch_rad = pitch
+                        panel_state.roll_rad = roll
+                        panel_state.yaw_rad = yaw
+                        panel_state.gimbal_yaw_world_rad = gy_w
+                        panel_state.gimbal_pitch_world_rad = gp_w
+                        panel_state.dx_start_mm = (float(data.qpos[0]) - x_start) * 1000.0
+                        panel_state.vx_est_mps = float(bridge.state.est.vx_est_mps)
+                        panel_state.fn_left_n = float(bridge.state.est.fn_left_n)
+                        panel_state.fn_right_n = float(bridge.state.est.fn_right_n)
+                        panel_state.airborne = bool(bridge.state.est.airborne)
+                        panel_state.l0_left_mm = kin_l.l0_m * 1000.0
+                        panel_state.l0_right_mm = kin_r.l0_m * 1000.0
+                        panel_state.hip_crank_sat = hip_crank_sat
+                        panel_state.wheel_sat = wheel_sat
+                        panel_state.max_loop_res_mm = loop_res
+                        panel_state.rec_samples = rec_count
+
+                    handle.sync()
+
+                next_sync += dt
+                sleep_s = next_sync - time.perf_counter()
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+                elif sleep_s < -0.05:
+                    next_sync = time.perf_counter()
+        finally:
+            if rec_fh is not None:
+                rec_fh.flush()
+                rec_fh.close()
+                print(f" [REC] Auto-saved {rec_count} samples -> {rec_path}")
 
     return 0
 

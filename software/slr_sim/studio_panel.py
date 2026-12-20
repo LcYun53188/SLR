@@ -70,6 +70,11 @@ class SlrPanelState:
     wheel_sat: float = 0.0
     max_loop_res_mm: float = 0.0
 
+    # 1000 Hz CSV data recording (UI <-> Sim)
+    recording: bool = False
+    rec_samples: int = 0
+    rec_last_file: str = ""
+
 
 class SlrControlPanelPlugin(plugin.ViewerPlugin):
     """Hosted Dear ImGui side panel inside MuJoCo Studio 4.2.0."""
@@ -87,25 +92,34 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             shape_hint=plugin.GuiShapeHint.TALL,
         )
 
+    def _set_mode(self, st: SlrPanelState, new_mode: int) -> None:
+        if st.target_mode != new_mode:
+            if new_mode == SLR_MODE_MOVE or st.target_mode == SLR_MODE_MOVE:
+                st.target_vx_mps = 0.0
+                st.target_yaw_rate_radps = 0.0
+            if new_mode == SLR_MODE_RECOVERY:
+                st.target_l0_m = 0.135
+            st.target_mode = new_mode
+
     def _build_panel(self) -> None:
         st = self._state
         with st.lock:
             # --- 1. Mode & Safety ---
             imgui.Text("Control Mode (slr_control.dll @ 1000 Hz)")
             if imgui.RadioButton("STAND", st.target_mode == SLR_MODE_STAND):
-                st.target_mode = SLR_MODE_STAND
+                self._set_mode(st, SLR_MODE_STAND)
             imgui.SameLine()
             if imgui.RadioButton("MOVE", st.target_mode == SLR_MODE_MOVE):
-                st.target_mode = SLR_MODE_MOVE
+                self._set_mode(st, SLR_MODE_MOVE)
             imgui.SameLine()
             if imgui.RadioButton("RECOVERY", st.target_mode == SLR_MODE_RECOVERY):
-                st.target_mode = SLR_MODE_RECOVERY
+                self._set_mode(st, SLR_MODE_RECOVERY)
 
             if imgui.RadioButton("DAMPING", st.target_mode == SLR_MODE_DAMPING):
-                st.target_mode = SLR_MODE_DAMPING
+                self._set_mode(st, SLR_MODE_DAMPING)
             imgui.SameLine()
             if imgui.RadioButton("SAFE_STOP", st.target_mode == SLR_MODE_SAFE_STOP):
-                st.target_mode = SLR_MODE_SAFE_STOP
+                self._set_mode(st, SLR_MODE_SAFE_STOP)
 
             if imgui.Button("Reset Home"):
                 st.reset_pose = "home"
@@ -123,6 +137,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 st.reset_requested = True
                 st.target_vx_mps = 0.0
                 st.target_yaw_rate_radps = 0.0
+                st.target_l0_m = 0.135
                 st.target_mode = SLR_MODE_RECOVERY
             imgui.SameLine()
             if imgui.Button("Prone Front -> Recovery"):
@@ -131,6 +146,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 st.reset_requested = True
                 st.target_vx_mps = 0.0
                 st.target_yaw_rate_radps = 0.0
+                st.target_l0_m = 0.135
                 st.target_mode = SLR_MODE_RECOVERY
             if imgui.Button("Supine (Upside-Down) -> Recovery"):
                 st.demo_cycle = False
@@ -138,6 +154,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 st.reset_requested = True
                 st.target_vx_mps = 0.0
                 st.target_yaw_rate_radps = 0.0
+                st.target_l0_m = 0.135
                 st.target_mode = SLR_MODE_RECOVERY
 
             if st.fault_flags == 0:
@@ -225,3 +242,22 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
 
             imgui.ProgressBar(min(1.0, max(0.0, st.hip_crank_sat)), overlay=f"Hip/Crank {st.hip_crank_sat*100:.0f}%")
             imgui.ProgressBar(min(1.0, max(0.0, st.wheel_sat)), overlay=f"Wheel {st.wheel_sat*100:.0f}%")
+
+            imgui.Separator()
+
+            # --- 6. 1000 Hz CSV Data Recording ---
+            imgui.Text("Data Recording (1000 Hz CSV)")
+            if not st.recording:
+                if imgui.Button("Start Recording"):
+                    st.recording = True
+                    st.rec_samples = 0
+            else:
+                if imgui.Button("Stop & Save CSV"):
+                    st.recording = False
+                imgui.SameLine()
+                imgui.TextColored(
+                    imgui.Vec4(1.0, 0.35, 0.25, 1.0),
+                    f"REC ({st.rec_samples / 1000.0:.2f} s, {st.rec_samples} pts)",
+                )
+            if st.rec_last_file:
+                imgui.Text(f"Saved: {st.rec_last_file}")
