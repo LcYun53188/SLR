@@ -42,6 +42,16 @@ SLR_API void slr_lqr_compute(
     double* out_tp_hip_nm
 );
 
+/**
+ * Compute dedicated high-Qx recovery-catch LQR outputs at optimal stand-up length L0 = 0.135 m.
+ * Used exclusively during SLR_MODE_RECOVERY to minimize horizontal stand-up travel.
+ */
+SLR_API void slr_lqr_compute_recovery(
+    const double state_err[6],
+    double* out_t_wheel_nm,
+    double* out_tp_hip_nm
+);
+
 #ifdef __cplusplus
 }
 #endif

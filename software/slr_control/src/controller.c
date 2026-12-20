@@ -24,13 +24,14 @@ static const double SLR_MOVE_X_ERR_CLAMP_M   = 0.15;
 static const double SLR_MOVE_YAW_ERR_CLAMP   = 0.50;
 static const double SLR_CENT_FORCE_CLAMP_N   = 8.0;
 
-/* Phase 4 recovery constants */
-static const double SLR_REC_DELTA_TUCK_RAD   = -0.75; /* L0 ~= 0.1273 m, q_knee ~= -0.616 rad */
+/* Phase 4.6 recovery constants (Option A: soft direct tuck-under at L0 = 0.135 m) */
+static const double SLR_REC_DELTA_TUCK_RAD   = -0.80; /* L0 ~= 0.1236 m, compact tuck */
+static const double SLR_REC_STAND_L0_M       = 0.135; /* Optimal short stand-up leg length */
 static const double SLR_REC_DELTA_EXT_RAD    = +0.42; /* L0 ~= 0.2052 m, full extension for supine flip */
-static const double SLR_REC_SWING_VEL_MAX    = 5.50;  /* rad/s */
-static const double SLR_REC_SWING_ACC_MAX    = 18.0;  /* rad/s^2 */
-static const double SLR_REC_FRONT_PHI0_RAD   = -0.15; /* Under-hip ready leg angle */
-static const double SLR_REC_MAX_HIP_TWIST    = 7.3;   /* ~1.16 turns safety bound */
+static const double SLR_REC_TUCK_RATE_RADPS  = 2.00;  /* rad/s (soft crank tuck ramp) */
+static const double SLR_REC_UNDER_VEL_MAX    = 1.15;  /* rad/s (gentle ground-level tuck-under) */
+static const double SLR_REC_UNDER_ACC_MAX    = 3.00;  /* rad/s^2 */
+static const double SLR_REC_BLEND_TIME_S     = 0.30;  /* s (torque soft-blend into LQR) */
 
 /* Gimbal pitch_link physical parameters (from slr_robot.xml) */
 static const double SLR_GIMBAL_PITCH_MASS_KG = 0.136052;
@@ -68,11 +69,87 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->rec_hip_ref_rad = 0.0;
     state->rec_hip_vel_radps = 0.0;
     state->rec_hip_target_rad = 0.0;
+    state->rec_delta_ref_rad = 0.0;
     state->rec_wheel_l0_rad = 0.0;
     state->rec_wheel_r0_rad = 0.0;
     state->rec_ready_ticks = 0u;
     state->rec_flip_side = 1;
     state->rec_upright_ticks = 0u;
+    {
+        int i;
+        for (i = 0; i < SLR_ACT_COUNT; ++i) {
+            state->rec_blend_tau[i] = 0.0;
+        }
+    }
+    state->rec_l0_override_active = 0u;
+    state->rec_auto_takeover = 0u;
+    state->rec_auto_stable_ticks = 0u;
+    state->last_user_l0_m = 0.175;
+    state->last_user_l0_valid = 0u;
+}
+
+static void compute_body_r3_row(
+    const double quat[4],
+    double* out_r31,
+    double* out_r32,
+    double* out_r33
+) {
+    double qw = quat[0];
+    double qx = quat[1];
+    double qy = quat[2];
+    double qz = quat[3];
+    double qn = sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    if (qn > 1e-9) {
+        double inv_qn = 1.0 / qn;
+        qw *= inv_qn;
+        qx *= inv_qn;
+        qy *= inv_qn;
+        qz *= inv_qn;
+    }
+    /* World +Z expressed in body frame = 3rd row of R_body_to_world */
+    *out_r31 = 2.0 * (qx * qz - qw * qy);
+    *out_r32 = 2.0 * (qy * qz + qw * qx);
+    *out_r33 = 1.0 - 2.0 * (qx * qx + qy * qy);
+}
+
+static int is_robot_fallen_or_prone(
+    const SlrSensorFrame* sensor,
+    int was_balance
+) {
+    double yaw = 0.0, pitch = 0.0, roll = 0.0;
+    double r31 = 0.0, r32 = 0.0, r33 = 1.0;
+    SlrLegKinematics kin_l, kin_r;
+
+    slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
+    compute_body_r3_row(sensor->imu_quat, &r31, &r32, &r33);
+
+    if (r33 < 0.80 || fabs(pitch) > 0.45 || fabs(roll) > 0.45) {
+        return 1;
+    }
+
+    if (!was_balance) {
+        slr_leg_fk(
+            sensor->joint_pos[SLR_ACT_LEFT_HIP],
+            sensor->joint_pos[SLR_ACT_LEFT_CRANK],
+            sensor->joint_vel[SLR_ACT_LEFT_HIP],
+            sensor->joint_vel[SLR_ACT_LEFT_CRANK],
+            &kin_l
+        );
+        slr_leg_fk(
+            sensor->joint_pos[SLR_ACT_RIGHT_HIP],
+            sensor->joint_pos[SLR_ACT_RIGHT_CRANK],
+            sensor->joint_vel[SLR_ACT_RIGHT_HIP],
+            sensor->joint_vel[SLR_ACT_RIGHT_CRANK],
+            &kin_r
+        );
+        if (kin_l.valid && kin_r.valid) {
+            double phi0_world = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch);
+            if (fabs(phi0_world) > 0.35) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 void slr_controller_init(SlrControllerState* state, double dt_s) {
@@ -160,13 +237,16 @@ static void compute_gimbal_control(
     *out_tau_pitch = tau_p;
 }
 
-/* Shared LQR + VMC balance step used by SLR_MODE_STAND, SLR_MODE_MOVE, and REC_LQR_SETTLE. */
-static void step_balance_lqr(
+/* Shared LQR + VMC balance step used by SLR_MODE_STAND, SLR_MODE_MOVE, and SLR_MODE_RECOVERY.
+ * Returns 1 on normal execution, 0 if attitude/kinematics guard triggered. */
+static int step_balance_lqr(
     SlrControllerState* state,
     const SlrSensorFrame* sensor,
     const SlrUserCommand* user_cmd,
     SlrControlCmd* out_cmd,
-    int allow_move
+    int allow_move,
+    int use_recovery_lqr,
+    int in_recovery
 ) {
     double yaw = 0.0, pitch = 0.0, roll = 0.0;
     double droll = sensor->imu_gyro[0];
@@ -176,11 +256,14 @@ static void step_balance_lqr(
 
     slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
 
-    if (fabs(pitch) > SLR_ATTITUDE_MAX_RAD || fabs(roll) > SLR_ATTITUDE_MAX_RAD) {
-        state->mode = SLR_MODE_SAFE_STOP;
+    double att_limit = in_recovery ? 0.95 : SLR_ATTITUDE_MAX_RAD;
+    if (fabs(pitch) > att_limit || fabs(roll) > att_limit) {
         state->stand_ref_latched = 0u;
-        out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
-        return;
+        if (!in_recovery) {
+            state->mode = SLR_MODE_SAFE_STOP;
+            out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
+        }
+        return 0;
     }
 
     slr_leg_fk(
@@ -202,7 +285,7 @@ static void step_balance_lqr(
         state->mode = SLR_MODE_SAFE_STOP;
         state->stand_ref_latched = 0u;
         out_cmd->fault_flags |= SLR_FAULT_KINEMATICS_SING;
-        return;
+        return 0;
     }
 
     /* Update hardware-only state estimator (velocity fusion + Fn lift-off detection) */
@@ -344,7 +427,11 @@ static void step_balance_lqr(
 
         double t_wheel_lqr = 0.0;
         double tp_hip_lqr = 0.0;
-        slr_lqr_compute(l0_avg, state_err, &t_wheel_lqr, &tp_hip_lqr);
+        if (use_recovery_lqr) {
+            slr_lqr_compute_recovery(state_err, &t_wheel_lqr, &tp_hip_lqr);
+        } else {
+            slr_lqr_compute(l0_avg, state_err, &t_wheel_lqr, &tp_hip_lqr);
+        }
 
         /* Viscous damping feedforward on wheel joint (b_w = 0.01 N*m*s/rad) during cruise */
         if (allow_move) {
@@ -395,6 +482,7 @@ static void step_balance_lqr(
         &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
         &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
     );
+    return 1;
 }
 
 /*
@@ -447,18 +535,9 @@ static void step_recovery(
     double dcr_r = sensor->joint_vel[SLR_ACT_RIGHT_CRANK];
     double th_avg = 0.5 * (th_l + th_r);
 
-    /* Compute R_33 (body +Z in world Z) and R_32 (body +Y in world Z) from chassis IMU quaternion */
-    double qw = sensor->imu_quat[0];
-    double qx = sensor->imu_quat[1];
-    double qy = sensor->imu_quat[2];
-    double qz = sensor->imu_quat[3];
-    double qn = sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
-    if (qn > 1e-9) {
-        double inv_qn = 1.0 / qn;
-        qw *= inv_qn; qx *= inv_qn; qy *= inv_qn; qz *= inv_qn;
-    }
-    double r33 = 1.0 - 2.0 * (qx * qx + qy * qy);
-    double r32 = 2.0 * (qy * qz + qw * qx);
+    /* Compute world +Z in body frame (r31, r32, r33) from chassis IMU quaternion */
+    double r31 = 0.0, r32 = 0.0, r33 = 1.0;
+    compute_body_r3_row(sensor->imu_quat, &r31, &r32, &r33);
 
     if (state->rec_phase == SLR_REC_IDLE) {
         state->rec_phase_time_s = 0.0;
@@ -467,14 +546,17 @@ static void step_recovery(
         state->rec_upright_ticks = 0u;
         state->stand_ref_latched = 0u;
 
-        if (r33 < 0.35) {
-            /* Supine or side-fallen: enter asymmetric roll self-righting */
+        /*
+         * Pose classification:
+         * 1) Face-down (r31 < -0.75) or tail-down (r31 > +0.75) with low roll (|r32| < 0.50):
+         *    use symmetric pitch settle in ALIGN_TUCK instead of chaotic side-roll flipping.
+         * 2) Supine or side-fallen (r33 < 0.35): controlled anti-overroll self-righting.
+         * 3) Prone on belly (r33 >= 0.35): direct ALIGN_TUCK -> SWING_OVER -> BRACE_LIFT.
+         */
+        int face_or_tail_down = (fabs(r31) > 0.75 && fabs(r32) < 0.50) ? 1 : 0;
+
+        if (r33 < 0.35 && !face_or_tail_down) {
             state->rec_phase = SLR_REC_FLIP_UPRIGHT;
-            /*
-             * When nearly flat upside-down (|r32| < 0.5), push with left leg (+1) to tip onto right side;
-             * once resting on a side (r32 > 0 => right side down, r32 < 0 => left side down),
-             * push the ground-side leg toward +Z_b while extending the upper leg toward -Z_b as counterweight.
-             */
             state->rec_flip_side = (r32 >= 0.0) ? -1 : 1; /* -1: right leg pushes +Z_b, +1: left leg pushes +Z_b */
             double th_push = (state->rec_flip_side > 0) ? th_l : th_r;
             state->rec_hip_ref_rad = th_push;
@@ -482,7 +564,29 @@ static void step_recovery(
         } else {
             state->rec_phase = SLR_REC_ALIGN_TUCK;
             state->rec_hip_ref_rad = th_avg;
-            state->rec_hip_target_rad = th_avg;
+            state->rec_delta_ref_rad = 0.5 * ((cr_l - th_l) + (cr_r - th_r));
+            if (face_or_tail_down) {
+                /*
+                 * Overhead push-up righting:
+                 * Swing tucked legs over the sky to the top/front of the fallen chassis,
+                 * then extend legs to gently lever the body upright onto its belly guide wheels.
+                 */
+                double phi_norm = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
+                if (r31 < 0.0) {
+                    /* Face-down (+X down): swing via sky (+pi/2) to front-overhead (+4.45 rad) */
+                    if (phi_norm < -SLR_PI * 0.5) phi_norm += SLR_TWO_PI;
+                    state->rec_hip_target_rad = th_avg + (4.45 - phi_norm);
+                    state->rec_flip_side = 1;
+                } else {
+                    /* Tail-down (-X down): swing via sky (-pi/2) to rear-overhead (-5.25 rad) */
+                    if (phi_norm > SLR_PI * 0.5) phi_norm -= SLR_TWO_PI;
+                    state->rec_hip_target_rad = th_avg + (-5.25 - phi_norm);
+                    state->rec_flip_side = -1;
+                }
+            } else {
+                state->rec_hip_target_rad = th_avg;
+                state->rec_flip_side = 0;
+            }
         }
     }
 
@@ -497,19 +601,23 @@ static void step_recovery(
         );
 
         double droll = sensor->imu_gyro[0];
+        double dpitch = sensor->imu_gyro[1];
 
-        if (fabs(roll) < 1.15 && fabs(pitch) < 1.35) {
-            /*
-             * Body has rolled past the tipping point onto its belly:
-             * damp hips and tuck crank delta so the chassis lands flat (roll~=0, pitch~=0)
-             * without tipping nose-down or overshooting onto the opposite side.
-             */
-            out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = -0.8 * dth_l;
-            out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = -0.8 * dth_r;
+        /*
+         * Anti-overroll braking condition (no static deadzone!):
+         * Withdraw push torque only when body is actively rolling toward upright
+         * (|droll| > 0.4 && roll * droll < -0.6) OR already nearly upright (r33 > 0.65).
+         */
+        int rolling_to_belly = (fabs(roll) < 1.35 && fabs(droll) > 0.4 && (roll * droll < -0.6)) ? 1 : 0;
+        int near_belly = (r33 > 0.65) ? 1 : 0;
+
+        if (near_belly || rolling_to_belly) {
+            out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = -1.2 * dth_l;
+            out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = -1.2 * dth_r;
             out_cmd->torque_nm[SLR_ACT_LEFT_CRANK] =
-                18.0 * (th_l + SLR_REC_DELTA_TUCK_RAD - cr_l) - 1.0 * dcr_l;
+                16.0 * (th_l + SLR_REC_DELTA_TUCK_RAD - cr_l) - 1.2 * dcr_l;
             out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK] =
-                18.0 * (th_r + SLR_REC_DELTA_TUCK_RAD - cr_r) - 1.0 * dcr_r;
+                16.0 * (th_r + SLR_REC_DELTA_TUCK_RAD - cr_r) - 1.2 * dcr_r;
         } else {
             int push_is_left = (state->rec_flip_side > 0) ? 1 : 0;
             double th_push = push_is_left ? th_l : th_r;
@@ -522,28 +630,27 @@ static void step_recovery(
             double cr_cw = push_is_left ? cr_r : cr_l;
             double dcr_cw = push_is_left ? dcr_r : dcr_l;
 
-            /* Advance pushing leg reference briskly toward +Z_b (pi) */
+            /* Controlled, gentle-speed push toward +Z_b (pi) to avoid violent flinging */
             double rem = state->rec_hip_target_rad - state->rec_hip_ref_rad;
-            double max_step = 7.5 * state->dt_s;
+            double max_step = 3.2 * state->dt_s;
             state->rec_hip_ref_rad += clamp_double(rem, -max_step, max_step);
 
-            /* Once pushing leg is near +Z_b, extend to full length to roll chassis upright */
-            int at_top = (fabs(state->rec_hip_target_rad - th_push) < 0.45 || state->rec_phase_time_s > 0.50) ? 1 : 0;
+            int at_top = (fabs(state->rec_hip_target_rad - th_push) < 0.45 || state->rec_phase_time_s > 0.75) ? 1 : 0;
             double delta_push = at_top ? SLR_REC_DELTA_EXT_RAD : SLR_REC_DELTA_TUCK_RAD;
 
-            double kp_p = at_top ? 30.0 : 22.0;
-            double kd_p = 1.2;
-            double kp_c = at_top ? 42.0 : 22.0;
-            double kd_c = 1.2;
+            double kp_p = at_top ? 15.0 : 12.0;
+            double kd_p = 1.4;
+            double kp_c = at_top ? 20.0 : 15.0;
+            double kd_c = 1.4;
 
             double tau_hip_push = kp_p * (state->rec_hip_ref_rad - th_push) - kd_p * dth_push;
             double tau_cr_push = kp_c * (state->rec_hip_ref_rad + delta_push - cr_push) - kd_c * dcr_push;
 
-            /* Counterweight (upper) leg extends toward belly (-Z_b) to shift CoM over tipping point */
+            /* Counterweight leg gently extends toward belly (-Z_b), retracts early as |roll| drops */
             double th_cw_target = th_cw + slr_wrap_pi(0.0 - th_cw);
-            double delta_cw = at_top ? SLR_REC_DELTA_EXT_RAD : SLR_REC_DELTA_TUCK_RAD;
-            double tau_hip_cw = 18.0 * (th_cw_target - th_cw) - 1.0 * dth_cw;
-            double tau_cr_cw = 24.0 * (th_cw_target + delta_cw - cr_cw) - 1.0 * dcr_cw;
+            double delta_cw = (at_top && fabs(roll) > 1.45) ? SLR_REC_DELTA_EXT_RAD : SLR_REC_DELTA_TUCK_RAD;
+            double tau_hip_cw = 11.0 * (th_cw_target - th_cw) - 1.2 * dth_cw;
+            double tau_cr_cw = 15.0 * (th_cw_target + delta_cw - cr_cw) - 1.2 * dcr_cw;
 
             if (push_is_left) {
                 out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = tau_hip_push;
@@ -561,21 +668,32 @@ static void step_recovery(
         out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.10 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
         out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.10 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
 
-        if (fabs(roll) < 0.45 && fabs(pitch) < 0.90 && fabs(droll) < 1.5) {
+        /*
+         * Exit to ALIGN_TUCK either when cleanly upright (r33 > 0.80) OR when settled past
+         * the side balance point (r33 >= 0.35 && |droll| < 0.4), where symmetric leg tucking
+         * drops the chassis flat onto its belly guide wheels.
+         */
+        int settled_upright = (r33 > 0.80 && fabs(roll) < 0.38 && fabs(pitch) < 0.85 &&
+                               fabs(droll) < 0.9 && fabs(dpitch) < 1.5) ? 1 : 0;
+        int settled_past_side = (r33 >= 0.35 && fabs(droll) < 0.40 && fabs(dpitch) < 0.80) ? 1 : 0;
+        if (settled_upright || settled_past_side) {
             state->rec_upright_ticks++;
         } else {
             state->rec_upright_ticks = 0u;
         }
 
-        if (state->rec_upright_ticks >= 60u) {
+        uint16_t exit_ticks = settled_upright ? 120u : 200u;
+        if (state->rec_upright_ticks >= exit_ticks) {
             state->rec_phase = SLR_REC_ALIGN_TUCK;
             state->rec_phase_time_s = 0.0;
             state->rec_hip_ref_rad = th_avg;
             state->rec_hip_vel_radps = 0.0;
             state->rec_hip_target_rad = th_avg;
+            state->rec_delta_ref_rad = 0.5 * ((cr_l - th_l) + (cr_r - th_r));
             state->rec_upright_ticks = 0u;
-        } else if (state->rec_phase_time_s >= 1.1 && fabs(roll) >= 1.15) {
-            /* Swap pushing leg to kick over if stalled on turret/side */
+            state->rec_flip_side = 0;
+        } else if (state->rec_phase_time_s >= 1.2 && r33 < 0.35) {
+            /* Swap pushing leg if stalled on turret/side */
             state->rec_flip_side = -state->rec_flip_side;
             double th_next = (state->rec_flip_side > 0) ? th_l : th_r;
             state->rec_hip_ref_rad = th_next;
@@ -583,19 +701,96 @@ static void step_recovery(
             state->rec_phase_time_s = 0.0;
         }
     } else if (state->rec_phase == SLR_REC_ALIGN_TUCK) {
-        /* Hold gimbal strictly aligned along body X axis so legs clear turret & barrel */
+        int overhead_pushup = (state->rec_flip_side == 1 || state->rec_flip_side == -1) ? 1 : 0;
+
+        /* Guard against accidental side-tip when not executing overhead push-up */
+        if (!overhead_pushup && r33 < 0.35) {
+            state->rec_phase = SLR_REC_IDLE;
+            state->rec_phase_time_s = 0.0;
+            return;
+        }
+
+        if (overhead_pushup) {
+            /*
+             * Overhead push-up righting with passive gimbal unloading (Plan B):
+             * 1) While chassis is tipped (r33 < 0.75), unload gimbal yaw & pitch with pure damping
+             *    so the barrel never scrubs against the floor, twists the chassis, or stalls motors.
+             * 2) Keep legs tucked while swinging over the sky toward chassis top/front, then extend
+             *    to gently lever chassis upright onto belly guide wheels.
+             * 3) Once r33 >= 0.75 (gimbal clear of ground), exit push-up and re-center gimbal to (0, 0).
+             */
+            out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW] = -0.08 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
+            out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH] = -0.04 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
+
+            if (r33 >= 0.75) {
+                state->rec_flip_side = 0;
+                state->rec_hip_ref_rad = th_avg;
+                state->rec_hip_target_rad = th_avg;
+                state->rec_phase_time_s = 0.0;
+                state->rec_upright_ticks = 0u;
+            } else if (state->rec_phase_time_s >= 2.6) {
+                /* Fallback to roll self-righting if stalled */
+                state->rec_phase = SLR_REC_FLIP_UPRIGHT;
+                state->rec_phase_time_s = 0.0;
+                state->rec_flip_side = (r32 >= 0.0) ? -1 : 1;
+                double th_push = (state->rec_flip_side > 0) ? th_l : th_r;
+                state->rec_hip_ref_rad = th_push;
+                state->rec_hip_target_rad = th_push + slr_wrap_pi(SLR_PI - th_push);
+                return;
+            }
+
+            double step_h = 3.5 * state->dt_s;
+            state->rec_hip_ref_rad += clamp_double(
+                state->rec_hip_target_rad - state->rec_hip_ref_rad, -step_h, step_h
+            );
+
+            double ext_window = (state->rec_flip_side > 0) ? 2.10 : 2.90;
+            int past_sky = (fabs(state->rec_hip_target_rad - th_avg) < ext_window) ? 1 : 0;
+            double tgt_delta = past_sky ? SLR_REC_DELTA_EXT_RAD : SLR_REC_DELTA_TUCK_RAD;
+            double max_ddelta = 3.0 * state->dt_s;
+            state->rec_delta_ref_rad += clamp_double(
+                tgt_delta - state->rec_delta_ref_rad, -max_ddelta, max_ddelta
+            );
+
+            double sync_term = 8.0 * (th_r - th_l);
+            out_cmd->torque_nm[SLR_ACT_LEFT_HIP] =
+                16.0 * (state->rec_hip_ref_rad - th_l) - 1.2 * dth_l + sync_term;
+            out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] =
+                16.0 * (state->rec_hip_ref_rad - th_r) - 1.2 * dth_r - sync_term;
+            out_cmd->torque_nm[SLR_ACT_LEFT_CRANK] =
+                20.0 * (th_l + state->rec_delta_ref_rad - cr_l) - 1.2 * dcr_l;
+            out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK] =
+                20.0 * (th_r + state->rec_delta_ref_rad - cr_r) - 1.2 * dcr_r;
+            out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+            out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+            return;
+        }
+
+        /* Chassis upright on belly guide wheels (gimbal clear of ground): re-center gimbal to (0, 0) */
         compute_gimbal_hold(
             sensor, 0.0, 0.0,
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
         );
 
-        /* Joint-space tuck: hold hip near current angle, drive crank-hip to SLR_REC_DELTA_TUCK_RAD */
-        const double kp_hip = 16.0;
+        /* Normal prone belly tuck & settle before SWING_OVER */
+        double max_ddelta = SLR_REC_TUCK_RATE_RADPS * state->dt_s;
+        state->rec_delta_ref_rad += clamp_double(
+            SLR_REC_DELTA_TUCK_RAD - state->rec_delta_ref_rad, -max_ddelta, max_ddelta
+        );
+
+        if (fabs(pitch) >= 0.70) {
+            double phi0_world_now = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch);
+            double d_down = slr_wrap_pi(0.0 - phi0_world_now);
+            double step_h = 1.5 * state->dt_s;
+            state->rec_hip_ref_rad += clamp_double(d_down, -step_h, step_h);
+        }
+
+        const double kp_hip = 8.0;
         const double kd_hip = 1.0;
-        const double kp_cr = 18.0;
-        const double kd_cr = 1.0;
-        const double k_sync = 8.0;
+        const double kp_cr = 12.0;
+        const double kd_cr = 0.9;
+        const double k_sync = 6.0;
 
         double sync_term = k_sync * (th_r - th_l);
         out_cmd->torque_nm[SLR_ACT_LEFT_HIP] =
@@ -604,72 +799,80 @@ static void step_recovery(
             kp_hip * (state->rec_hip_ref_rad - th_r) - kd_hip * dth_r - sync_term;
 
         out_cmd->torque_nm[SLR_ACT_LEFT_CRANK] =
-            kp_cr * (state->rec_hip_ref_rad + SLR_REC_DELTA_TUCK_RAD - cr_l) - kd_cr * dcr_l;
+            kp_cr * (th_l + state->rec_delta_ref_rad - cr_l) - kd_cr * dcr_l;
         out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK] =
-            kp_cr * (state->rec_hip_ref_rad + SLR_REC_DELTA_TUCK_RAD - cr_r) - kd_cr * dcr_r;
+            kp_cr * (th_r + state->rec_delta_ref_rad - cr_r) - kd_cr * dcr_r;
 
-        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
-        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.15 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.15 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
 
         double delta_l = cr_l - th_l;
         double delta_r = cr_r - th_r;
         double gyaw_err = fabs(slr_wrap_pi(sensor->joint_pos[SLR_ACT_GIMBAL_YAW]));
-        int tucked = (fabs(delta_l - SLR_REC_DELTA_TUCK_RAD) < 0.14 &&
-                      fabs(delta_r - SLR_REC_DELTA_TUCK_RAD) < 0.14) ? 1 : 0;
+        int tucked = (fabs(delta_l - SLR_REC_DELTA_TUCK_RAD) < 0.10 &&
+                      fabs(delta_r - SLR_REC_DELTA_TUCK_RAD) < 0.10 &&
+                      fabs(state->rec_delta_ref_rad - SLR_REC_DELTA_TUCK_RAD) < 0.02) ? 1 : 0;
         int gimbal_ok = (gyaw_err < 0.25) ? 1 : 0;
+        int belly_settled = (r33 >= 0.80 && fabs(pitch) < 0.65 &&
+                             fabs(sensor->imu_gyro[0]) < 0.8 && fabs(sensor->imu_gyro[1]) < 1.2) ? 1 : 0;
+        if (belly_settled) {
+            state->rec_upright_ticks++;
+        } else {
+            state->rec_upright_ticks = 0u;
+        }
+        int pitch_settled = (state->rec_upright_ticks >= 200u) ? 1 : 0;
 
-        if ((tucked && gimbal_ok && state->rec_phase_time_s >= 0.18) || state->rec_phase_time_s >= 0.65) {
-            double phi0_world = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch);
-            if (phi0_world > 0.35) {
+        if ((tucked && gimbal_ok && pitch_settled && state->rec_phase_time_s >= 0.35) ||
+            (pitch_settled && state->rec_phase_time_s >= 0.90) ||
+            state->rec_phase_time_s >= 1.60) {
+            double phi0_body = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
+            double phi0_world = slr_wrap_pi(phi0_body + pitch);
+            if (fabs(phi0_body) > 0.20 || fabs(phi0_world) > 0.25) {
                 /*
-                 * Legs are behind the body (+phi0_world): swing over +Z to under-hip ready pose.
-                 * Unwrapped positive increment: (2*pi + SLR_REC_FRONT_PHI0_RAD) - phi0_world.
+                 * Option A: Direct shortest-path ground-level tuck-under toward phi0_body = 0.0
+                 * (wheels directly under hip axis; avoids over-shooting hip target when resting pitched on guide wheels).
                  */
-                double d_ang = (SLR_TWO_PI + SLR_REC_FRONT_PHI0_RAD) - phi0_world;
-                double target_hip = th_avg + d_ang;
-                if (fabs(target_hip) > SLR_REC_MAX_HIP_TWIST) {
-                    target_hip = clamp_double(target_hip, -SLR_REC_MAX_HIP_TWIST, SLR_REC_MAX_HIP_TWIST);
-                }
-                state->rec_hip_ref_rad = th_avg;
-                state->rec_hip_vel_radps = 0.0;
-                state->rec_hip_target_rad = target_hip;
-                state->rec_phase = SLR_REC_SWING_OVER;
-                state->rec_phase_time_s = 0.0;
-            } else if (phi0_world < -0.35) {
-                /*
-                 * Legs are in front of the body (-phi0_world): smoothly tuck & sweep underneath
-                 * toward SLR_REC_FRONT_PHI0_RAD without going over the top.
-                 */
-                double d_ang = SLR_REC_FRONT_PHI0_RAD - phi0_world;
+                double d_ang = slr_wrap_pi(0.0 - phi0_body);
                 state->rec_hip_ref_rad = th_avg;
                 state->rec_hip_vel_radps = 0.0;
                 state->rec_hip_target_rad = th_avg + d_ang;
                 state->rec_phase = SLR_REC_SWING_OVER;
                 state->rec_phase_time_s = 0.0;
             } else {
-                state->rec_wheel_l0_rad = sensor->joint_pos[SLR_ACT_LEFT_WHEEL];
-                state->rec_wheel_r0_rad = sensor->joint_pos[SLR_ACT_RIGHT_WHEEL];
-                state->l0_cmd_m = clamp_double(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.130, 0.195);
+                int j;
+                for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                    state->rec_blend_tau[j] = out_cmd->torque_nm[j];
+                }
+                state->l0_cmd_m = clamp_double(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.125, 0.195);
                 state->rec_ready_ticks = 0u;
+                state->stand_ref_latched = 0u;
+                slr_estimator_reset(&state->est);
                 state->rec_phase = SLR_REC_BRACE_LIFT;
                 state->rec_phase_time_s = 0.0;
             }
         }
     } else if (state->rec_phase == SLR_REC_SWING_OVER) {
-        /* Keep gimbal centered during leg sweep */
+        /* Guard against accidental side-tip or over-pitch during swing-under */
+        if (r33 < 0.35) {
+            state->rec_phase = SLR_REC_IDLE;
+            state->rec_phase_time_s = 0.0;
+            return;
+        }
+
+        /* Keep gimbal centered during gentle ground-level tuck-under */
         compute_gimbal_hold(
             sensor, 0.0, 0.0,
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
         );
 
-        /* Trapezoidal velocity profile in joint space (no atan2 wraparound) */
+        /* Smooth, low-speed trapezoidal profile pulling legs gently under the chassis */
         double rem = state->rec_hip_target_rad - state->rec_hip_ref_rad;
         double sign = (rem >= 0.0) ? 1.0 : -1.0;
         double dist = fabs(rem);
-        double v_stop = sqrt(2.0 * SLR_REC_SWING_ACC_MAX * dist);
-        double v_des = sign * ((v_stop < SLR_REC_SWING_VEL_MAX) ? v_stop : SLR_REC_SWING_VEL_MAX);
-        double dv_max = SLR_REC_SWING_ACC_MAX * state->dt_s;
+        double v_stop = sqrt(2.0 * SLR_REC_UNDER_ACC_MAX * dist);
+        double v_des = sign * ((v_stop < SLR_REC_UNDER_VEL_MAX) ? v_stop : SLR_REC_UNDER_VEL_MAX);
+        double dv_max = SLR_REC_UNDER_ACC_MAX * state->dt_s;
         state->rec_hip_vel_radps += clamp_double(v_des - state->rec_hip_vel_radps, -dv_max, dv_max);
         state->rec_hip_ref_rad += state->rec_hip_vel_radps * state->dt_s;
         if ((sign > 0.0 && state->rec_hip_ref_rad > state->rec_hip_target_rad) ||
@@ -678,13 +881,13 @@ static void step_recovery(
             state->rec_hip_vel_radps = 0.0;
         }
 
-        const double kp_hip = 22.0;
+        const double kp_hip = 14.0;
         const double kd_hip = 1.2;
-        const double kp_cr = 22.0;
-        const double kd_cr = 1.1;
-        const double k_sync = 12.0;
+        const double kp_cr = 16.0;
+        const double kd_cr = 1.0;
+        const double k_sync = 8.0;
 
-        double sync_term = k_sync * (th_r - th_l) + 0.6 * (dth_r - dth_l);
+        double sync_term = k_sync * (th_r - th_l) + 0.5 * (dth_r - dth_l);
         out_cmd->torque_nm[SLR_ACT_LEFT_HIP] =
             kp_hip * (state->rec_hip_ref_rad - th_l) + kd_hip * (state->rec_hip_vel_radps - dth_l) + sync_term;
         out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] =
@@ -697,52 +900,123 @@ static void step_recovery(
             kp_cr * (state->rec_hip_ref_rad + SLR_REC_DELTA_TUCK_RAD - cr_r) +
             kd_cr * (state->rec_hip_vel_radps - dcr_r);
 
-        /* Light wheel damping while airborne, stronger braking on ground contact */
-        double kd_w = (dist < 1.3) ? 0.30 : 0.04;
-        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -kd_w * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
-        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -kd_w * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
-
+        /*
+         * Gentle roll-under wheel assist driven by phi0_world_now; taper to pure damping
+         * once legs are close to vertical under chassis so wheels never kick the body over.
+         */
         double phi0_world_now = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch);
-        if ((fabs(state->rec_hip_target_rad - state->rec_hip_ref_rad) < 0.03 &&
-             fabs(state->rec_hip_target_rad - th_avg) < 0.25) ||
-            (dist < 0.8 && fabs(phi0_world_now) < 0.30 && fabs(pitch) < 0.45) ||
-            state->rec_phase_time_s >= 2.2) {
-            state->rec_wheel_l0_rad = sensor->joint_pos[SLR_ACT_LEFT_WHEEL];
-            state->rec_wheel_r0_rad = sensor->joint_pos[SLR_ACT_RIGHT_WHEEL];
-            state->l0_cmd_m = clamp_double(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.130, 0.195);
+        double t_w_assist = 0.0;
+        if (fabs(phi0_world_now) > 0.35) {
+            t_w_assist = (phi0_world_now >= 0.0) ? +0.35 : -0.40;
+        }
+        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = t_w_assist - 0.04 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = t_w_assist - 0.04 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+
+        int attitude_ready = (fabs(pitch) < 0.85 && fabs(roll) < 0.45 && r33 > 0.55) ? 1 : 0;
+        int legs_ready =
+            ((fabs(state->rec_hip_target_rad - state->rec_hip_ref_rad) < 0.03 &&
+              fabs(state->rec_hip_target_rad - th_avg) < 0.20) ||
+             (dist < 0.55 && fabs(phi0_world_now) < 0.28 && fabs(pitch) < 0.72)) ? 1 : 0;
+
+        if (attitude_ready && legs_ready) {
+            int j;
+            for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                state->rec_blend_tau[j] = out_cmd->torque_nm[j];
+            }
+            state->l0_cmd_m = clamp_double(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.125, 0.195);
             state->rec_ready_ticks = 0u;
             state->stand_ref_latched = 0u;
             slr_estimator_reset(&state->est);
             state->rec_phase = SLR_REC_BRACE_LIFT;
             state->rec_phase_time_s = 0.0;
+        } else if (state->rec_phase_time_s >= 2.4) {
+            /* Do not force-enter LQR with bad attitude; re-evaluate pose from IDLE */
+            if (attitude_ready && fabs(phi0_world_now) < 0.45) {
+                int j;
+                for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                    state->rec_blend_tau[j] = out_cmd->torque_nm[j];
+                }
+                state->l0_cmd_m = clamp_double(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.125, 0.195);
+                state->rec_ready_ticks = 0u;
+                state->stand_ref_latched = 0u;
+                slr_estimator_reset(&state->est);
+                state->rec_phase = SLR_REC_BRACE_LIFT;
+                state->rec_phase_time_s = 0.0;
+            } else {
+                state->rec_phase = SLR_REC_IDLE;
+                state->rec_phase_time_s = 0.0;
+            }
         }
     } else if (state->rec_phase == SLR_REC_BRACE_LIFT) {
         /*
-         * Near-upright lift & position-holding LQR catch:
-         * Immediately engage position-holding LQR (allow_move=0) so x_err actively
-         * brakes backward excursion and minimizes total stand-up travel distance.
+         * Soft torque-blended handoff into standard smooth LQR at L0 = 0.135 m:
+         * Linearly blends from pre-handoff torques to standard LQR over 0.25 s,
+         * eliminating hard step impacts and -3 N*m wheel kicks.
          */
         SlrUserCommand lift_cmd = *user_cmd;
         lift_cmd.target_mode = SLR_MODE_STAND;
         lift_cmd.target_vx_mps = 0.0;
         lift_cmd.target_yaw_rate_radps = 0.0;
         lift_cmd.target_roll_rad = 0.0;
-        step_balance_lqr(state, sensor, &lift_cmd, out_cmd, 0);
+        lift_cmd.target_leg_length_m = SLR_REC_STAND_L0_M;
+        /* Keep gimbal centered on chassis +X during lift */
+        lift_cmd.gimbal_world_frame = 0u;
+        lift_cmd.target_gimbal_yaw_rad = 0.0;
+        lift_cmd.target_gimbal_pitch_rad = 0.0;
+        if (!step_balance_lqr(state, sensor, &lift_cmd, out_cmd, 0, 0, 1) || r33 < 0.50) {
+            /* Attitude lost mid-lift: gracefully fall back to IDLE and retry without fault deadlock */
+            int j;
+            for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                out_cmd->torque_nm[j] = 0.0;
+            }
+            state->rec_phase = SLR_REC_IDLE;
+            state->rec_phase_time_s = 0.0;
+            state->stand_ref_latched = 0u;
+            return;
+        }
 
-        double l0_avg = 0.5 * (kin_l.l0_m + kin_r.l0_m);
+        if (state->rec_phase_time_s < SLR_REC_BLEND_TIME_S) {
+            double alpha = clamp_double(state->rec_phase_time_s / SLR_REC_BLEND_TIME_S, 0.0, 1.0);
+            int j;
+            for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                out_cmd->torque_nm[j] =
+                    (1.0 - alpha) * state->rec_blend_tau[j] + alpha * out_cmd->torque_nm[j];
+            }
+        }
+
         double theta_avg = 0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch;
-        if (fabs(pitch) < 0.15 && fabs(theta_avg) < 0.18 && l0_avg > 0.150) {
+        if (state->rec_phase_time_s >= SLR_REC_BLEND_TIME_S &&
+            fabs(pitch) < 0.08 && fabs(theta_avg) < 0.12) {
             state->rec_ready_ticks++;
         } else {
             state->rec_ready_ticks = 0u;
         }
-        if (state->rec_ready_ticks >= 20u) {
+        if (state->rec_ready_ticks >= 25u || state->rec_phase_time_s >= 1.2) {
             state->rec_phase = SLR_REC_LQR_SETTLE;
             state->rec_phase_time_s = 0.0;
         }
     } else {
-        /* REC_LQR_SETTLE: Near-equilibrium LQR stand balance */
-        step_balance_lqr(state, sensor, user_cmd, out_cmd, 0);
+        /*
+         * REC_LQR_SETTLE: Smooth standard LQR hold at optimal short stand-up length L0 = 0.135 m.
+         * Switching to STAND/MOVE later keeps L0 = 0.135 m until user explicitly changes L0.
+         */
+        SlrUserCommand settle_cmd = *user_cmd;
+        settle_cmd.target_leg_length_m = SLR_REC_STAND_L0_M;
+        /* Now upright & settled: smoothly re-center gimbal to chassis +X (0, 0) */
+        state->rec_flip_side = 0;
+        settle_cmd.gimbal_world_frame = 0u;
+        settle_cmd.target_gimbal_yaw_rad = 0.0;
+        settle_cmd.target_gimbal_pitch_rad = 0.0;
+        if (!step_balance_lqr(state, sensor, &settle_cmd, out_cmd, 0, 0, 1) || r33 < 0.50) {
+            int j;
+            for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                out_cmd->torque_nm[j] = 0.0;
+            }
+            state->rec_phase = SLR_REC_IDLE;
+            state->rec_phase_time_s = 0.0;
+            state->stand_ref_latched = 0u;
+            return;
+        }
     }
 }
 
@@ -824,11 +1098,66 @@ void slr_controller_step(
     }
 
     SlrMode prev_mode = state->mode;
-    state->mode = user_cmd->target_mode;
+    SlrMode req_mode = user_cmd->target_mode;
 
-    /* Preserve stand_ref_latched across seamless STAND <-> MOVE transitions */
+    /* Track explicit user leg-length edits so RECOVERY L0 sync persists until user changes L0 */
+    double req_l0 = clamp_double(user_cmd->target_leg_length_m, 0.135, 0.200);
+    if (!state->last_user_l0_valid) {
+        state->last_user_l0_m = req_l0;
+        state->last_user_l0_valid = 1u;
+    } else if (state->rec_l0_override_active && fabs(req_l0 - state->last_user_l0_m) > 1e-4) {
+        state->rec_l0_override_active = 0u;
+    }
+    state->last_user_l0_m = req_l0;
+
     int was_balance = (prev_mode == SLR_MODE_STAND || prev_mode == SLR_MODE_MOVE ||
                        (prev_mode == SLR_MODE_RECOVERY && state->rec_phase == SLR_REC_LQR_SETTLE)) ? 1 : 0;
+
+    /*
+     * Fallen auto-recovery takeover:
+     * When switching directly to STAND or MOVE while fallen/prone on the ground,
+     * automatically execute RECOVERY until upright and settled, then seamlessly hand off.
+     */
+    if (req_mode == SLR_MODE_STAND || req_mode == SLR_MODE_MOVE) {
+        if (state->rec_auto_takeover) {
+            double yaw = 0.0, pitch = 0.0, roll = 0.0;
+            slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
+            if (state->rec_phase == SLR_REC_LQR_SETTLE &&
+                fabs(pitch) < 0.08 && fabs(roll) < 0.08 &&
+                fabs(sensor->imu_gyro[0]) < 0.4 && fabs(sensor->imu_gyro[1]) < 0.4) {
+                state->rec_auto_stable_ticks++;
+            } else {
+                state->rec_auto_stable_ticks = 0u;
+            }
+            if (state->rec_auto_stable_ticks >= 300u) {
+                state->rec_auto_takeover = 0u;
+                state->rec_auto_stable_ticks = 0u;
+                state->mode = req_mode;
+            } else {
+                state->mode = SLR_MODE_RECOVERY;
+            }
+        } else if (!was_balance && is_robot_fallen_or_prone(sensor, was_balance)) {
+            state->rec_auto_takeover = 1u;
+            state->rec_auto_stable_ticks = 0u;
+            state->rec_phase = SLR_REC_IDLE;
+            state->mode = SLR_MODE_RECOVERY;
+        } else {
+            state->mode = req_mode;
+        }
+    } else {
+        state->rec_auto_takeover = 0u;
+        state->rec_auto_stable_ticks = 0u;
+        state->mode = req_mode;
+    }
+
+    /* Zero locomotion velocity ramps on MOVE entry or exit */
+    if ((prev_mode != SLR_MODE_MOVE && state->mode == SLR_MODE_MOVE) ||
+        (prev_mode == SLR_MODE_MOVE && state->mode != SLR_MODE_MOVE)) {
+        state->vx_cmd_mps = 0.0;
+        state->yaw_rate_cmd_radps = 0.0;
+    }
+
+    /* Preserve stand_ref_latched across seamless STAND <-> MOVE / RECOVERY-settle transitions */
     int is_balance = (state->mode == SLR_MODE_STAND || state->mode == SLR_MODE_MOVE) ? 1 : 0;
     if (!is_balance && state->mode != SLR_MODE_RECOVERY) {
         state->stand_ref_latched = 0u;
@@ -839,6 +1168,14 @@ void slr_controller_step(
 
     if (state->mode != SLR_MODE_RECOVERY) {
         state->rec_phase = SLR_REC_IDLE;
+    } else {
+        /* Latch RECOVERY leg length for subsequent modes until user explicitly changes L0 */
+        state->rec_l0_override_active = 1u;
+    }
+
+    SlrUserCommand eff_cmd = *user_cmd;
+    if (state->rec_l0_override_active) {
+        eff_cmd.target_leg_length_m = SLR_REC_STAND_L0_M;
     }
 
     if (state->mode == SLR_MODE_DAMPING) {
@@ -848,8 +1185,8 @@ void slr_controller_step(
         }
     } else if (state->mode == SLR_MODE_BENCH_VMC) {
         SlrLegKinematics kin_l, kin_r;
-        const double l0_ref = clamp_double(user_cmd->target_leg_length_m, 0.135, 0.205);
-        const double phi0_ref = clamp_double(user_cmd->target_leg_phi_rad, -0.45, 0.45);
+        const double l0_ref = clamp_double(eff_cmd.target_leg_length_m, 0.135, 0.205);
+        const double phi0_ref = clamp_double(eff_cmd.target_leg_phi_rad, -0.45, 0.45);
 
         const double kp_l0 = 500.0;
         const double kd_l0 = 28.0;
@@ -890,11 +1227,11 @@ void slr_controller_step(
             out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH] = -0.02 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
         }
     } else if (state->mode == SLR_MODE_STAND) {
-        step_balance_lqr(state, sensor, user_cmd, out_cmd, 0);
+        step_balance_lqr(state, sensor, &eff_cmd, out_cmd, 0, 0, 0);
     } else if (state->mode == SLR_MODE_MOVE) {
-        step_balance_lqr(state, sensor, user_cmd, out_cmd, 1);
+        step_balance_lqr(state, sensor, &eff_cmd, out_cmd, 1, 0, 0);
     } else if (state->mode == SLR_MODE_RECOVERY) {
-        step_recovery(state, sensor, user_cmd, out_cmd);
+        step_recovery(state, sensor, &eff_cmd, out_cmd);
     } else {
         state->mode = SLR_MODE_SAFE_STOP;
     }

@@ -35,11 +35,20 @@ typedef struct {
     double rec_hip_ref_rad;
     double rec_hip_vel_radps;
     double rec_hip_target_rad;
+    double rec_delta_ref_rad;
     double rec_wheel_l0_rad;
     double rec_wheel_r0_rad;
     uint16_t rec_ready_ticks;
     int rec_flip_side;
     uint16_t rec_upright_ticks;
+    double rec_blend_tau[SLR_ACT_COUNT];
+
+    /* Phase 4.7: FSM mode-sync & fallen auto-recovery takeover */
+    uint8_t rec_l0_override_active;
+    uint8_t rec_auto_takeover;
+    uint16_t rec_auto_stable_ticks;
+    double last_user_l0_m;
+    uint8_t last_user_l0_valid;
 } SlrControllerState;
 
 /** Initialize controller state with fixed control period dt_s [s]. */
