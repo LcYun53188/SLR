@@ -49,6 +49,25 @@ typedef struct {
     uint16_t rec_auto_stable_ticks;
     double last_user_l0_m;
     uint8_t last_user_l0_valid;
+
+    /* Phase 5: Jump FSM, banked-turn roll feedforward, & slope anti-rollback */
+    SlrJumpPhase jump_phase;
+    double jump_phase_time_s;
+    double jump_cooldown_s;
+    uint8_t jump_prev_trigger;
+    double jump_pre_l0_m;
+    double roll_bank_filt_rad;
+    double slope_tau_ff_nm;
+
+    /* Phase 6: Step-climb / curb-mount FSM (B key) */
+    SlrClimbPhase climb_phase;
+    double climb_phase_time_s;
+    uint8_t climb_tuck_done;
+    double climb_hip_ref_rad;
+    double climb_hip_target_rad;
+    double climb_delta_ref_rad;
+    double climb_blend_tau[SLR_ACT_COUNT];
+    uint16_t climb_ready_ticks;
 } SlrControllerState;
 
 /** Initialize controller state with fixed control period dt_s [s]. */

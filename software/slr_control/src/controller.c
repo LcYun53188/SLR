@@ -18,11 +18,31 @@ static const double SLR_ATTITUDE_MAX_RAD = 0.70;
 /* Phase 4 locomotion limits */
 static const double SLR_MAX_VX_MPS           = 1.50;
 static const double SLR_MAX_AX_MPS2          = 2.50;
+static const double SLR_SPIN_MAX_AX_MPS2     = 6.00;
+static const double SLR_SPIN_PHASE_TAU_S     = 0.40;
 static const double SLR_MAX_YAW_RATE_RADPS   = 4.00;
 static const double SLR_MAX_YAW_ACC_RADPS2   = 10.00;
+static const double SLR_DEFAULT_SPIN_RADPS   = 2.80;
 static const double SLR_MOVE_X_ERR_CLAMP_M   = 0.15;
 static const double SLR_MOVE_YAW_ERR_CLAMP   = 0.50;
 static const double SLR_CENT_FORCE_CLAMP_N   = 8.0;
+static const double SLR_BANK_ROLL_GAIN       = 0.85;
+static const double SLR_BANK_ROLL_MAX_RAD    = 0.14;
+static const double SLR_SLOPE_TAU_MAX_NM     = 0.60;
+
+/* Phase 5 jump FSM constants */
+static const double SLR_JUMP_CROUCH_L0_M     = 0.125;
+static const double SLR_JUMP_THRUST_L0_M     = 0.205;
+static const double SLR_JUMP_AIR_L0_M        = 0.140;
+static const double SLR_JUMP_LAND_L0_M       = 0.148;
+static const double SLR_JUMP_THRUST_BOOST_N  = 45.0;
+static const double SLR_JUMP_COOLDOWN_S      = 0.40;
+
+/* Phase 6 step-climb constants (B key: hold to mount, release to max-clearance tuck & stand) */
+static const double SLR_CLIMB_MOUNT_L0_M     = 0.198;
+static const double SLR_CLIMB_TUCK_DELTA_RAD = -0.82; /* Shortest leg = max ground clearance */
+static const double SLR_CLIMB_STAND_L0_M     = 0.135;
+static const double SLR_CLIMB_BLEND_TIME_S   = 0.30;
 
 /* Phase 4.6 recovery constants (Option A: soft direct tuck-under at L0 = 0.135 m) */
 static const double SLR_REC_DELTA_TUCK_RAD   = -0.80; /* L0 ~= 0.1236 m, compact tuck */
@@ -86,6 +106,26 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->rec_auto_stable_ticks = 0u;
     state->last_user_l0_m = 0.175;
     state->last_user_l0_valid = 0u;
+    state->jump_phase = SLR_JUMP_IDLE;
+    state->jump_phase_time_s = 0.0;
+    state->jump_cooldown_s = 0.0;
+    state->jump_prev_trigger = 0u;
+    state->jump_pre_l0_m = 0.175;
+    state->roll_bank_filt_rad = 0.0;
+    state->slope_tau_ff_nm = 0.0;
+    state->climb_phase = SLR_CLIMB_IDLE;
+    state->climb_phase_time_s = 0.0;
+    state->climb_tuck_done = 0u;
+    state->climb_hip_ref_rad = 0.0;
+    state->climb_hip_target_rad = 0.0;
+    state->climb_delta_ref_rad = 0.0;
+    state->climb_ready_ticks = 0u;
+    {
+        int i;
+        for (i = 0; i < SLR_ACT_COUNT; ++i) {
+            state->climb_blend_tau[i] = 0.0;
+        }
+    }
 }
 
 static void compute_body_r3_row(
@@ -216,9 +256,9 @@ static void compute_gimbal_control(
     double d_g_pitch = gy * cr - gz * sr;
     double d_g_yaw = (gy * sr + gz * cr) / cp;
 
-    /* World-frame Yaw stabilization + gentle viscous friction decoupling */
+    /* World-frame Yaw stabilization + viscous friction decoupling (matches MJCF damping=0.01) */
     double yaw_err = slr_wrap_pi(user_cmd->target_gimbal_yaw_rad - g_yaw);
-    *out_tau_yaw = 3.2 * yaw_err - 0.16 * d_g_yaw + 0.008 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
+    *out_tau_yaw = 3.2 * yaw_err - 0.16 * d_g_yaw + 0.010 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
 
     /* World-frame Pitch stabilization + exact CoM gravity compensation + soft joint-limit guard */
     double pitch_target = clamp_double(user_cmd->target_gimbal_pitch_rad, -0.50, 0.20);
@@ -256,7 +296,7 @@ static int step_balance_lqr(
 
     slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
 
-    double att_limit = in_recovery ? 0.95 : SLR_ATTITUDE_MAX_RAD;
+    double att_limit = (in_recovery || state->climb_phase != SLR_CLIMB_IDLE) ? 0.85 : SLR_ATTITUDE_MAX_RAD;
     if (fabs(pitch) > att_limit || fabs(roll) > att_limit) {
         state->stand_ref_latched = 0u;
         if (!in_recovery) {
@@ -331,15 +371,47 @@ static int step_balance_lqr(
     }
     state->was_airborne = state->est.airborne;
 
-    /* Velocity & yaw-rate command ramps */
-    double target_vx = allow_move
-        ? clamp_double(user_cmd->target_vx_mps, -SLR_MAX_VX_MPS, SLR_MAX_VX_MPS)
-        : 0.0;
-    double target_wz = allow_move
-        ? clamp_double(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS)
-        : 0.0;
+    /* Velocity & yaw-rate command ramps (chassis coordination: INDEPENDENT / FOLLOW_GIMBAL / SPIN) */
+    double q_yaw_rel = slr_wrap_pi(sensor->joint_pos[SLR_ACT_GIMBAL_YAW]);
+    double follow_err = slr_wrap_pi(q_yaw_rel - user_cmd->chassis_follow_offset_rad);
+    SlrChassisMode c_mode = allow_move ? user_cmd->chassis_mode : SLR_CHASSIS_INDEPENDENT;
 
-    double max_dvx = SLR_MAX_AX_MPS2 * state->dt_s;
+    double target_vx = 0.0;
+    double target_wz = 0.0;
+    int spin_moving = 0;
+    if (allow_move) {
+        if (c_mode == SLR_CHASSIS_FOLLOW_GIMBAL) {
+            double vx_raw = clamp_double(user_cmd->target_vx_mps, -SLR_MAX_VX_MPS, SLR_MAX_VX_MPS);
+            if (state->climb_phase == SLR_CLIMB_MOUNT) {
+                vx_raw = clamp_double(vx_raw, -0.45, 0.45);
+            }
+            /* Project driving-frame forward command onto chassis +X axis */
+            target_vx = vx_raw * cos(follow_err);
+            target_wz = 0.0;
+        } else if (c_mode == SLR_CHASSIS_SPIN) {
+            double vx_raw = clamp_double(user_cmd->target_vx_mps, -SLR_MAX_VX_MPS, SLR_MAX_VX_MPS);
+            if (fabs(user_cmd->target_yaw_rate_radps) > 0.1) {
+                target_wz = clamp_double(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS);
+            } else {
+                target_wz = SLR_DEFAULT_SPIN_RADPS;
+            }
+            if (fabs(vx_raw) > 0.02) {
+                /* Moving spin: project gimbal-frame velocity onto spinning chassis +X with 1st-order LQR phase lead */
+                double phase_lead = atan2(dyaw * SLR_SPIN_PHASE_TAU_S, 1.0);
+                double lead_ang = slr_wrap_pi(q_yaw_rel - phase_lead);
+                target_vx = clamp_double(1.4 * vx_raw * cos(lead_ang), -1.20, 1.20);
+                spin_moving = 1;
+            } else {
+                target_vx = 0.0;
+            }
+        } else {
+            target_vx = clamp_double(user_cmd->target_vx_mps, -SLR_MAX_VX_MPS, SLR_MAX_VX_MPS);
+            target_wz = clamp_double(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS);
+        }
+    }
+
+    double max_ax = spin_moving ? SLR_SPIN_MAX_AX_MPS2 : SLR_MAX_AX_MPS2;
+    double max_dvx = max_ax * state->dt_s;
     double max_dwz = SLR_MAX_YAW_ACC_RADPS2 * state->dt_s;
     state->vx_cmd_mps += clamp_double(target_vx - state->vx_cmd_mps, -max_dvx, max_dvx);
     state->yaw_rate_cmd_radps += clamp_double(target_wz - state->yaw_rate_cmd_radps, -max_dwz, max_dwz);
@@ -351,7 +423,7 @@ static int step_balance_lqr(
      *   on acceleration and reverse-kick undershoot on braking.
      * - Once stopped (|vx_cmd| <= 0.02 and |dx_est| <= 0.06): latch x0_m for rock-solid parking.
      */
-    int is_moving_vx = (allow_move && (fabs(state->vx_cmd_mps) > 0.02 || fabs(dx_est) > 0.06)) ? 1 : 0;
+    int is_moving_vx = (allow_move && (spin_moving || fabs(state->vx_cmd_mps) > 0.02 || fabs(dx_est) > 0.06)) ? 1 : 0;
     double x_err;
     if (is_moving_vx) {
         state->x0_m = x_est;
@@ -360,8 +432,9 @@ static int step_balance_lqr(
         x_err = x_est - state->x0_m;
     }
 
-    /* Gentle quasi-static CoM balance trim (frozen during locomotion or push transients) */
-    if (!is_moving_vx && !state->est.airborne && fabs(dx_est) < 0.05 && fabs(state->yaw_rate_cmd_radps) < 0.05) {
+    /* Gentle quasi-static CoM balance trim (frozen during locomotion, yaw rotation, jump, or push transients) */
+    if (!is_moving_vx && !state->est.airborne && state->jump_phase == SLR_JUMP_IDLE &&
+        fabs(dx_est) < 0.05 && fabs(state->yaw_rate_cmd_radps) < 0.05 && fabs(dyaw) < 0.10) {
         const double k_trim = 0.10; /* rad / (m * s) */
         state->theta_trim_rad = clamp_double(
             state->theta_trim_rad - k_trim * clamp_double(x_err, -0.10, 0.10) * state->dt_s,
@@ -375,24 +448,102 @@ static int step_balance_lqr(
     double theta_avg = 0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch;
     double dtheta_avg = 0.5 * (kin_l.dphi0_radps + kin_r.dphi0_radps) + dpitch;
 
-    /* Rate-limited leg-length PD + Gravity feedforward + Roll & Centripetal compensation */
-    const double l0_target = clamp_double(user_cmd->target_leg_length_m, 0.135, 0.200);
-    const double max_dl0_step = 0.25 * state->dt_s;
-    state->l0_cmd_m += clamp_double(l0_target - state->l0_cmd_m, -max_dl0_step, max_dl0_step);
-    const double l0_ref = state->l0_cmd_m;
-    const double roll_ref = clamp_double(user_cmd->target_roll_rad, -0.25, 0.25);
+    /* Phase 5: Jump FSM state transitions (Spacebar rising edge) */
+    if (state->jump_cooldown_s > 0.0) {
+        state->jump_cooldown_s -= state->dt_s;
+        if (state->jump_cooldown_s < 0.0) {
+            state->jump_cooldown_s = 0.0;
+        }
+    }
+    int jump_edge = (user_cmd->jump_trigger && !state->jump_prev_trigger) ? 1 : 0;
+    state->jump_prev_trigger = user_cmd->jump_trigger;
 
-    const double kp_l0 = 550.0;
-    const double kd_l0 = 32.0;
+    if (!in_recovery && state->jump_phase == SLR_JUMP_IDLE && jump_edge &&
+        state->jump_cooldown_s <= 0.0 && !state->est.airborne &&
+        fabs(pitch) < 0.25 && fabs(roll) < 0.25) {
+        state->jump_phase = SLR_JUMP_CROUCH;
+        state->jump_phase_time_s = 0.0;
+        state->jump_pre_l0_m = state->l0_cmd_m;
+    }
+
+    if (state->jump_phase != SLR_JUMP_IDLE) {
+        state->jump_phase_time_s += state->dt_s;
+        if (state->jump_phase == SLR_JUMP_CROUCH) {
+            /* Hold Space to crouch & charge; stay crouched until Space is released */
+            double max_crouch = 0.45 * state->dt_s;
+            state->l0_cmd_m += clamp_double(SLR_JUMP_CROUCH_L0_M - state->l0_cmd_m, -max_crouch, max_crouch);
+            if (!user_cmd->jump_trigger && state->jump_phase_time_s >= 0.12) {
+                state->jump_phase = SLR_JUMP_THRUST;
+                state->jump_phase_time_s = 0.0;
+                state->l0_cmd_m = SLR_JUMP_THRUST_L0_M;
+            }
+        } else if (state->jump_phase == SLR_JUMP_THRUST) {
+            state->l0_cmd_m = SLR_JUMP_THRUST_L0_M;
+            if (l0_avg >= 0.196 || state->est.airborne || state->jump_phase_time_s >= 0.18) {
+                state->jump_phase = SLR_JUMP_AIRBORNE;
+                state->jump_phase_time_s = 0.0;
+                state->l0_cmd_m = SLR_JUMP_AIR_L0_M;
+            }
+        } else if (state->jump_phase == SLR_JUMP_AIRBORNE) {
+            state->l0_cmd_m = SLR_JUMP_AIR_L0_M;
+            int landed = (state->jump_phase_time_s >= 0.08 &&
+                          ((!state->est.airborne && (state->est.fn_left_n + state->est.fn_right_n) > 18.0) ||
+                           state->est.az_world_mps2 > 6.0)) ? 1 : 0;
+            if (landed || state->jump_phase_time_s >= 0.65) {
+                state->jump_phase = SLR_JUMP_LANDING;
+                state->jump_phase_time_s = 0.0;
+                state->x0_m = x_est;
+                state->yaw0_rad = yaw;
+                state->l0_cmd_m = clamp_double(l0_avg, 0.130, 0.195);
+            }
+        } else if (state->jump_phase == SLR_JUMP_LANDING) {
+            double land_tgt = (state->jump_phase_time_s < 0.12)
+                ? SLR_JUMP_LAND_L0_M
+                : clamp_double(user_cmd->target_leg_length_m, 0.135, 0.200);
+            double max_land = 0.35 * state->dt_s;
+            state->l0_cmd_m += clamp_double(land_tgt - state->l0_cmd_m, -max_land, max_land);
+            if ((state->jump_phase_time_s >= 0.25 && fabs(pitch) < 0.20) || state->jump_phase_time_s >= 0.45) {
+                state->jump_phase = SLR_JUMP_IDLE;
+                state->jump_phase_time_s = 0.0;
+                state->jump_cooldown_s = SLR_JUMP_COOLDOWN_S;
+            }
+        }
+    } else {
+        /* Rate-limited leg-length command during normal operation (preserve user L0 during B-key mount) */
+        const double l0_target = clamp_double(user_cmd->target_leg_length_m, 0.135, 0.200);
+        const double max_dl0_step = 0.25 * state->dt_s;
+        state->l0_cmd_m += clamp_double(l0_target - state->l0_cmd_m, -max_dl0_step, max_dl0_step);
+    }
+    const double l0_ref = state->l0_cmd_m;
+
+    /* Banked-turn automatic Roll feedforward (lean into turn: phi_bank = -k * atan(vx * dyaw / g)) */
+    double roll_bank_raw = 0.0;
+    int bank_active = (allow_move && !state->est.airborne &&
+                       state->jump_phase == SLR_JUMP_IDLE && c_mode != SLR_CHASSIS_SPIN) ? 1 : 0;
+    if (bank_active) {
+        roll_bank_raw = clamp_double(
+            -SLR_BANK_ROLL_GAIN * atan2(dx_est * dyaw, SLR_GRAVITY_MPS2),
+            -SLR_BANK_ROLL_MAX_RAD,
+            SLR_BANK_ROLL_MAX_RAD
+        );
+    }
+    double alpha_bank = (50.0 * state->dt_s) / (1.0 + 50.0 * state->dt_s);
+    state->roll_bank_filt_rad += alpha_bank * (roll_bank_raw - state->roll_bank_filt_rad);
+
+    const double roll_ref = clamp_double(user_cmd->target_roll_rad + state->roll_bank_filt_rad, -0.25, 0.25);
+
+    const double kp_l0 = (state->jump_phase == SLR_JUMP_LANDING) ? 280.0 : 550.0;
+    const double kd_l0 = (state->jump_phase == SLR_JUMP_LANDING) ? 42.0 : 32.0;
     const double kp_roll = 180.0;
     const double kd_roll = 12.0;
 
-    /* Centripetal roll feedforward when turning at speed */
+    /* Residual centripetal roll feedforward (reduced when automatic roll banking is active) */
     double h_com = l0_avg + SLR_BODY_COM_Z_M;
     double df_cent = 0.0;
     if (allow_move && !state->est.airborne && h_com > 0.05) {
+        double cent_scale = bank_active ? (1.0 - SLR_BANK_ROLL_GAIN) : 1.0;
         df_cent = clamp_double(
-            (SLR_BODY_MASS_KG * dx_est * dyaw * h_com) / SLR_WHEEL_TRACK_M,
+            cent_scale * (SLR_BODY_MASS_KG * dx_est * dyaw * h_com) / SLR_WHEEL_TRACK_M,
             -SLR_CENT_FORCE_CLAMP_N,
             SLR_CENT_FORCE_CLAMP_N
         );
@@ -406,10 +557,16 @@ static int step_balance_lqr(
 
     double f0_l, f0_r, tp_l, tp_r;
 
-    if (state->est.airborne) {
-        /* Airborne protection: retract/hold leg length, zero leg angle, damp wheels */
-        f0_l = kp_l0 * (l0_ref - kin_l.l0_m) - kd_l0 * kin_l.dl0_mps;
-        f0_r = kp_l0 * (l0_ref - kin_r.l0_m) - kd_l0 * kin_r.dl0_mps;
+    int in_air_ctrl = (state->jump_phase == SLR_JUMP_AIRBORNE ||
+                       (state->est.airborne &&
+                        state->jump_phase != SLR_JUMP_CROUCH &&
+                        state->jump_phase != SLR_JUMP_THRUST)) ? 1 : 0;
+    if (in_air_ctrl) {
+        /* Airborne protection / jump tuck: retract legs cleanly, zero leg angle, damp wheels */
+        double kp_air = (state->jump_phase == SLR_JUMP_AIRBORNE) ? 380.0 : kp_l0;
+        double kd_air = (state->jump_phase == SLR_JUMP_AIRBORNE) ? 24.0 : kd_l0;
+        f0_l = kp_air * (l0_ref - kin_l.l0_m) - kd_air * kin_l.dl0_mps;
+        f0_r = kp_air * (l0_ref - kin_r.l0_m) - kd_air * kin_r.dl0_mps;
         double tp_air = -12.0 * theta_avg - 0.8 * dtheta_avg;
         tp_l = tp_air + t_split;
         tp_r = tp_air - t_split;
@@ -417,8 +574,41 @@ static int step_balance_lqr(
         out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.03 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
         out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.03 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
     } else {
+        /*
+         * Hardware-only slope gravity feedforward / anti-rollback observer (zero terrain ground truth):
+         * - While driving: integrates (vx_cmd - dx_est) to reject uphill sag / downhill overspeed.
+         * - While parked: integrates (-x_err, -dx_est) to lock robot cleanly on slopes without rollback.
+         * - Pairs wheel torque feedforward with exact inverted-pendulum equilibrium lean theta_ff = tau / (0.5*m_b*g*L0)
+         *   so LQR does not fight the slope holding torque.
+         */
+        double theta_slope_ff = 0.0;
+        if (!in_recovery && state->jump_phase == SLR_JUMP_IDLE && c_mode != SLR_CHASSIS_SPIN) {
+            int quasi_steady = (fabs(target_vx - state->vx_cmd_mps) < 0.05 &&
+                                fabs(state->est.ax_horiz_mps2) < 0.50) ? 1 : 0;
+            double d_tau = 0.0;
+            if (quasi_steady) {
+                if (fabs(state->vx_cmd_mps) > 0.02) {
+                    d_tau = 0.45 * clamp_double(state->vx_cmd_mps - dx_est, -0.50, 0.50);
+                } else if (fabs(dx_est) < 0.25) {
+                    d_tau = -1.60 * clamp_double(x_err, -0.15, 0.15) - 0.90 * clamp_double(dx_est, -0.25, 0.25);
+                }
+            }
+            state->slope_tau_ff_nm = clamp_double(
+                state->slope_tau_ff_nm + d_tau * state->dt_s,
+                -SLR_SLOPE_TAU_MAX_NM,
+                SLR_SLOPE_TAU_MAX_NM
+            );
+            theta_slope_ff = clamp_double(
+                state->slope_tau_ff_nm / (SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * (l0_avg > 0.12 ? l0_avg : 0.12)),
+                -0.18,
+                0.18
+            );
+        } else {
+            state->slope_tau_ff_nm *= 0.995;
+        }
+
         double state_err[6];
-        state_err[0] = theta_avg - state->theta_trim_rad;
+        state_err[0] = theta_avg - (state->theta_trim_rad + theta_slope_ff);
         state_err[1] = dtheta_avg;
         state_err[2] = x_err;
         state_err[3] = dx_est - state->vx_cmd_mps;
@@ -437,28 +627,49 @@ static int step_balance_lqr(
         if (allow_move) {
             t_wheel_lqr += 0.010 * (state->vx_cmd_mps / SLR_WHEEL_RADIUS_M);
         }
+        t_wheel_lqr += state->slope_tau_ff_nm;
 
         const double f_ff = SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * cos(pitch);
         double df_roll = kp_roll * (roll_ref - roll) - kd_roll * droll - df_cent;
-        f0_l = f_ff + kp_l0 * (l0_ref - kin_l.l0_m) - kd_l0 * kin_l.dl0_mps + df_roll;
-        f0_r = f_ff + kp_l0 * (l0_ref - kin_r.l0_m) - kd_l0 * kin_r.dl0_mps - df_roll;
+        if (state->jump_phase == SLR_JUMP_THRUST) {
+            /* Explosive jump thrust (clamped by hardware VMC torque limits) */
+            f0_l = f_ff + 700.0 * (0.215 - kin_l.l0_m) - 10.0 * kin_l.dl0_mps + SLR_JUMP_THRUST_BOOST_N + df_roll;
+            f0_r = f_ff + 700.0 * (0.215 - kin_r.l0_m) - 10.0 * kin_r.dl0_mps + SLR_JUMP_THRUST_BOOST_N - df_roll;
+        } else {
+            f0_l = f_ff + kp_l0 * (l0_ref - kin_l.l0_m) - kd_l0 * kin_l.dl0_mps + df_roll;
+            f0_r = f_ff + kp_l0 * (l0_ref - kin_r.l0_m) - kd_l0 * kin_r.dl0_mps - df_roll;
+        }
 
         tp_l = tp_hip_lqr + t_split;
         tp_r = tp_hip_lqr - t_split;
 
         /* Yaw tracking via differential wheel torque */
-        if (allow_move && fabs(state->yaw_rate_cmd_radps) > 1e-3) {
-            state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + state->yaw_rate_cmd_radps * state->dt_s);
+        double t_yaw = 0.0;
+        if (allow_move && c_mode == SLR_CHASSIS_FOLLOW_GIMBAL) {
+            /*
+             * Chassis-follow-gimbal with optional free-look offset:
+             * Gimbal rotates first in world frame; chassis drives (q_yaw_rel - follow_offset) -> 0
+             * using hardware encoder only (zero IMU yaw drift).
+             */
+            double yaw_err = clamp_double(follow_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
+            state->yaw0_rad = slr_wrap_pi(yaw + yaw_err);
+            const double kp_yaw_follow = 2.0;
+            const double kd_yaw_follow = 0.30;
+            t_yaw = kp_yaw_follow * yaw_err - kd_yaw_follow * dyaw;
+        } else {
+            if (allow_move && fabs(state->yaw_rate_cmd_radps) > 1e-3) {
+                state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + state->yaw_rate_cmd_radps * state->dt_s);
+            }
+            double yaw_err = slr_wrap_pi(state->yaw0_rad - yaw);
+            if (allow_move) {
+                double yaw_err_clamped = clamp_double(yaw_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
+                state->yaw0_rad = slr_wrap_pi(yaw + yaw_err_clamped);
+                yaw_err = yaw_err_clamped;
+            }
+            const double kp_yaw = 1.6;
+            const double kd_yaw = 0.28;
+            t_yaw = kp_yaw * yaw_err + kd_yaw * (state->yaw_rate_cmd_radps - dyaw);
         }
-        double yaw_err = slr_wrap_pi(state->yaw0_rad - yaw);
-        if (allow_move) {
-            double yaw_err_clamped = clamp_double(yaw_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
-            state->yaw0_rad = slr_wrap_pi(yaw + yaw_err_clamped);
-            yaw_err = yaw_err_clamped;
-        }
-        const double kp_yaw = 1.6;
-        const double kd_yaw = 0.28;
-        double t_yaw = kp_yaw * yaw_err + kd_yaw * (state->yaw_rate_cmd_radps - dyaw);
 
         out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = t_wheel_lqr - t_yaw;
         out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = t_wheel_lqr + t_yaw;
@@ -476,12 +687,21 @@ static int step_balance_lqr(
     state->prev_f0_r_n = f0_r;
     state->prev_tp_r_nm = tp_r;
 
-    compute_gimbal_control(
-        sensor,
-        user_cmd,
-        &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
-        &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
-    );
+    if (state->climb_phase != SLR_CLIMB_IDLE) {
+        /* Lock gimbal strictly to chassis +X during step-climb to prevent gimbal-lock spinning */
+        compute_gimbal_hold(
+            sensor, 0.0, 0.0,
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+        );
+    } else {
+        compute_gimbal_control(
+            sensor,
+            user_cmd,
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+        );
+    }
     return 1;
 }
 
@@ -1114,39 +1334,17 @@ void slr_controller_step(
                        (prev_mode == SLR_MODE_RECOVERY && state->rec_phase == SLR_REC_LQR_SETTLE)) ? 1 : 0;
 
     /*
-     * Fallen auto-recovery takeover:
-     * When switching directly to STAND or MOVE while fallen/prone on the ground,
-     * automatically execute RECOVERY until upright and settled, then seamlessly hand off.
+     * Fallen safety policy (no automatic stand-up):
+     * When fallen/prone on the ground and STAND/MOVE is requested, remain in limp
+     * zero-torque SAFE_STOP until the operator explicitly holds RECOVERY (R key).
      */
-    if (req_mode == SLR_MODE_STAND || req_mode == SLR_MODE_MOVE) {
-        if (state->rec_auto_takeover) {
-            double yaw = 0.0, pitch = 0.0, roll = 0.0;
-            slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
-            if (state->rec_phase == SLR_REC_LQR_SETTLE &&
-                fabs(pitch) < 0.08 && fabs(roll) < 0.08 &&
-                fabs(sensor->imu_gyro[0]) < 0.4 && fabs(sensor->imu_gyro[1]) < 0.4) {
-                state->rec_auto_stable_ticks++;
-            } else {
-                state->rec_auto_stable_ticks = 0u;
-            }
-            if (state->rec_auto_stable_ticks >= 300u) {
-                state->rec_auto_takeover = 0u;
-                state->rec_auto_stable_ticks = 0u;
-                state->mode = req_mode;
-            } else {
-                state->mode = SLR_MODE_RECOVERY;
-            }
-        } else if (!was_balance && is_robot_fallen_or_prone(sensor, was_balance)) {
-            state->rec_auto_takeover = 1u;
-            state->rec_auto_stable_ticks = 0u;
-            state->rec_phase = SLR_REC_IDLE;
-            state->mode = SLR_MODE_RECOVERY;
-        } else {
-            state->mode = req_mode;
-        }
+    state->rec_auto_takeover = 0u;
+    state->rec_auto_stable_ticks = 0u;
+    if ((req_mode == SLR_MODE_STAND || req_mode == SLR_MODE_MOVE) &&
+        !was_balance && is_robot_fallen_or_prone(sensor, was_balance)) {
+        state->mode = SLR_MODE_SAFE_STOP;
+        state->rec_phase = SLR_REC_IDLE;
     } else {
-        state->rec_auto_takeover = 0u;
-        state->rec_auto_stable_ticks = 0u;
         state->mode = req_mode;
     }
 
@@ -1161,14 +1359,26 @@ void slr_controller_step(
     int is_balance = (state->mode == SLR_MODE_STAND || state->mode == SLR_MODE_MOVE) ? 1 : 0;
     if (!is_balance && state->mode != SLR_MODE_RECOVERY) {
         state->stand_ref_latched = 0u;
+        state->jump_phase = SLR_JUMP_IDLE;
+        state->jump_phase_time_s = 0.0;
+        state->climb_phase = SLR_CLIMB_IDLE;
+        state->climb_phase_time_s = 0.0;
+        state->roll_bank_filt_rad = 0.0;
+        state->slope_tau_ff_nm = 0.0;
         slr_estimator_reset(&state->est);
     } else if (is_balance && !was_balance) {
         state->stand_ref_latched = 0u;
+        state->jump_phase = SLR_JUMP_IDLE;
+        state->jump_phase_time_s = 0.0;
+        state->climb_phase = SLR_CLIMB_IDLE;
+        state->climb_phase_time_s = 0.0;
+        state->roll_bank_filt_rad = 0.0;
+        state->slope_tau_ff_nm = 0.0;
     }
 
-    if (state->mode != SLR_MODE_RECOVERY) {
+    if (state->mode != SLR_MODE_RECOVERY && state->climb_phase != SLR_CLIMB_STAND) {
         state->rec_phase = SLR_REC_IDLE;
-    } else {
+    } else if (state->mode == SLR_MODE_RECOVERY) {
         /* Latch RECOVERY leg length for subsequent modes until user explicitly changes L0 */
         state->rec_l0_override_active = 1u;
     }
@@ -1226,10 +1436,181 @@ void slr_controller_step(
             out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW] = -0.05 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
             out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH] = -0.02 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
         }
-    } else if (state->mode == SLR_MODE_STAND) {
-        step_balance_lqr(state, sensor, &eff_cmd, out_cmd, 0, 0, 0);
-    } else if (state->mode == SLR_MODE_MOVE) {
-        step_balance_lqr(state, sensor, &eff_cmd, out_cmd, 1, 0, 0);
+    } else if (state->mode == SLR_MODE_STAND || state->mode == SLR_MODE_MOVE) {
+        int allow_mv = (state->mode == SLR_MODE_MOVE) ? 1 : 0;
+
+        /* Phase 6: Step-climb / curb-mount FSM (B key) */
+        if (state->climb_phase == SLR_CLIMB_IDLE) {
+            if (eff_cmd.climb_trigger && state->jump_phase == SLR_JUMP_IDLE) {
+                state->climb_phase = SLR_CLIMB_MOUNT;
+                state->climb_phase_time_s = 0.0;
+                state->climb_tuck_done = 0u;
+                state->climb_ready_ticks = 0u;
+            }
+        } else if (state->climb_phase == SLR_CLIMB_MOUNT) {
+            state->climb_phase_time_s += state->dt_s;
+            if (!eff_cmd.climb_trigger) {
+                /* B released: start max-clearance tuck first, then swing legs under chassis */
+                double th_l = sensor->joint_pos[SLR_ACT_LEFT_HIP];
+                double th_r = sensor->joint_pos[SLR_ACT_RIGHT_HIP];
+                double cr_l = sensor->joint_pos[SLR_ACT_LEFT_CRANK];
+                double cr_r = sensor->joint_pos[SLR_ACT_RIGHT_CRANK];
+                state->climb_phase = SLR_CLIMB_RETRACT;
+                state->climb_phase_time_s = 0.0;
+                state->climb_tuck_done = 0u;
+                state->climb_hip_ref_rad = 0.5 * (th_l + th_r);
+                state->climb_hip_target_rad = state->climb_hip_ref_rad;
+                state->climb_delta_ref_rad = 0.5 * ((cr_l - th_l) + (cr_r - th_r));
+            }
+        }
+
+        if (state->climb_phase == SLR_CLIMB_RETRACT) {
+            double yaw_r = 0.0, pitch_r = 0.0, roll_r = 0.0;
+            slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw_r, &pitch_r, &roll_r);
+            state->climb_phase_time_s += state->dt_s;
+
+            if (fabs(pitch_r) < 0.55 && fabs(roll_r) < 0.55 && !state->est.airborne) {
+                /*
+                 * Chassis is upright on wheels: KEEP LQR balance active while retracting legs
+                 * smoothly to 0.125 m (never turn off LQR while upright on wheels -> zero 180-deg flip!).
+                 */
+                SlrUserCommand tuck_cmd = eff_cmd;
+                tuck_cmd.target_vx_mps = 0.0;
+                tuck_cmd.target_yaw_rate_radps = 0.0;
+                tuck_cmd.target_leg_length_m = 0.125;
+                double max_tuck_dl0 = 0.55 * state->dt_s;
+                state->l0_cmd_m += clamp_double(0.125 - state->l0_cmd_m, -max_tuck_dl0, max_tuck_dl0);
+                if (!step_balance_lqr(state, sensor, &tuck_cmd, out_cmd, 0, 0, 1)) {
+                    state->climb_phase = SLR_CLIMB_IDLE;
+                } else if (state->climb_phase_time_s >= 0.30) {
+                    int j;
+                    for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                        state->climb_blend_tau[j] = out_cmd->torque_nm[j];
+                    }
+                    state->climb_phase = SLR_CLIMB_STAND;
+                    state->climb_phase_time_s = 0.0;
+                    state->climb_ready_ticks = 0u;
+                }
+            } else {
+                /* Chassis belly mounted on step (pitched/airborne): max-clearance VMC tuck -> insert under chassis */
+                SlrLegKinematics kin_l, kin_r;
+                double th_l = sensor->joint_pos[SLR_ACT_LEFT_HIP];
+                double th_r = sensor->joint_pos[SLR_ACT_RIGHT_HIP];
+                double dth_l = sensor->joint_vel[SLR_ACT_LEFT_HIP];
+                double dth_r = sensor->joint_vel[SLR_ACT_RIGHT_HIP];
+                double cr_l = sensor->joint_pos[SLR_ACT_LEFT_CRANK];
+                double cr_r = sensor->joint_pos[SLR_ACT_RIGHT_CRANK];
+                double dcr_l = sensor->joint_vel[SLR_ACT_LEFT_CRANK];
+                double dcr_r = sensor->joint_vel[SLR_ACT_RIGHT_CRANK];
+
+                slr_leg_fk(th_l, cr_l, dth_l, dcr_l, &kin_l);
+                slr_leg_fk(th_r, cr_r, dth_r, dcr_r, &kin_r);
+                if (!kin_l.valid || !kin_r.valid) {
+                    state->climb_phase = SLR_CLIMB_IDLE;
+                    state->mode = SLR_MODE_SAFE_STOP;
+                    out_cmd->fault_flags |= SLR_FAULT_KINEMATICS_SING;
+                } else {
+                    const double l0_tuck_m = 0.125;
+                    double l0_avg_r = 0.5 * (kin_l.l0_m + kin_r.l0_m);
+                    if (!state->climb_tuck_done && (l0_avg_r < 0.132 || state->climb_phase_time_s >= 0.25)) {
+                        state->climb_tuck_done = 1u;
+                    }
+
+                    double f0_l = 320.0 * (l0_tuck_m - kin_l.l0_m) - 22.0 * kin_l.dl0_mps;
+                    double f0_r = 320.0 * (l0_tuck_m - kin_r.l0_m) - 22.0 * kin_r.dl0_mps;
+                    double t_split = 20.0 * (kin_r.phi0_rad - kin_l.phi0_rad) +
+                                     1.2 * (kin_r.dphi0_radps - kin_l.dphi0_radps);
+                    double tp_l = 10.0 * (0.0 - kin_l.phi0_rad) - 0.8 * kin_l.dphi0_radps + t_split;
+                    double tp_r = 10.0 * (0.0 - kin_r.phi0_rad) - 0.8 * kin_r.dphi0_radps - t_split;
+
+                    slr_leg_vmc(&kin_l, f0_l, tp_l,
+                                &out_cmd->torque_nm[SLR_ACT_LEFT_HIP],
+                                &out_cmd->torque_nm[SLR_ACT_LEFT_CRANK]);
+                    slr_leg_vmc(&kin_r, f0_r, tp_r,
+                                &out_cmd->torque_nm[SLR_ACT_RIGHT_HIP],
+                                &out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK]);
+
+                    out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+                    out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+
+                    compute_gimbal_hold(
+                        sensor, 0.0, 0.0,
+                        &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+                        &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+                    );
+
+                    double phi0_body_now = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
+                    if ((state->climb_tuck_done && fabs(phi0_body_now) < 0.16 && state->climb_phase_time_s >= 0.30) ||
+                        state->climb_phase_time_s >= 0.75) {
+                        int j;
+                        for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                            state->climb_blend_tau[j] = out_cmd->torque_nm[j];
+                        }
+                        state->l0_cmd_m = clamp_double(l0_avg_r, 0.125, 0.195);
+                        state->stand_ref_latched = 0u;
+                        slr_estimator_reset(&state->est);
+                        state->climb_phase = SLR_CLIMB_STAND;
+                        state->climb_phase_time_s = 0.0;
+                        state->climb_ready_ticks = 0u;
+                    }
+                }
+            }
+        } else if (state->climb_phase == SLR_CLIMB_STAND) {
+            double yaw_c = 0.0, pitch_c = 0.0, roll_c = 0.0;
+            slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw_c, &pitch_c, &roll_c);
+            state->climb_phase_time_s += state->dt_s;
+
+            if (state->rec_phase != SLR_REC_IDLE || fabs(pitch_c) > 0.65 || fabs(roll_c) > 0.55) {
+                /* Steep nose-down/belly mount on step: delegate to proven step_recovery on step surface */
+                SlrUserCommand rec_cmd = eff_cmd;
+                rec_cmd.target_mode = SLR_MODE_RECOVERY;
+                rec_cmd.target_leg_length_m = SLR_CLIMB_STAND_L0_M;
+                step_recovery(state, sensor, &rec_cmd, out_cmd);
+                if (state->rec_phase == SLR_REC_LQR_SETTLE &&
+                    fabs(pitch_c) < 0.10 && fabs(roll_c) < 0.10) {
+                    state->climb_ready_ticks++;
+                } else {
+                    state->climb_ready_ticks = 0u;
+                }
+                if (state->climb_ready_ticks >= 200u) {
+                    state->climb_phase = SLR_CLIMB_IDLE;
+                    state->climb_phase_time_s = 0.0;
+                    state->rec_phase = SLR_REC_IDLE;
+                    state->rec_l0_override_active = 1u;
+                }
+            } else {
+                SlrUserCommand stand_cmd = eff_cmd;
+                stand_cmd.target_vx_mps = 0.0;
+                stand_cmd.target_yaw_rate_radps = 0.0;
+                stand_cmd.target_roll_rad = 0.0;
+                stand_cmd.target_leg_length_m = SLR_CLIMB_STAND_L0_M;
+
+                if (!step_balance_lqr(state, sensor, &stand_cmd, out_cmd, 0, 0, 1)) {
+                    state->climb_phase = SLR_CLIMB_IDLE;
+                } else {
+                    if (state->climb_phase_time_s < SLR_CLIMB_BLEND_TIME_S) {
+                        double alpha = clamp_double(state->climb_phase_time_s / SLR_CLIMB_BLEND_TIME_S, 0.0, 1.0);
+                        int j;
+                        for (j = 0; j < SLR_ACT_COUNT; ++j) {
+                            out_cmd->torque_nm[j] =
+                                (1.0 - alpha) * state->climb_blend_tau[j] + alpha * out_cmd->torque_nm[j];
+                        }
+                    }
+                    if (state->climb_phase_time_s >= SLR_CLIMB_BLEND_TIME_S &&
+                        fabs(pitch_c) < 0.10 && fabs(roll_c) < 0.10) {
+                        state->climb_ready_ticks++;
+                    } else {
+                        state->climb_ready_ticks = 0u;
+                    }
+                    if (state->climb_ready_ticks >= 200u || state->climb_phase_time_s >= 0.90) {
+                        state->climb_phase = SLR_CLIMB_IDLE;
+                        state->climb_phase_time_s = 0.0;
+                    }
+                }
+            }
+        } else {
+            step_balance_lqr(state, sensor, &eff_cmd, out_cmd, allow_mv, 0, 0);
+        }
     } else if (state->mode == SLR_MODE_RECOVERY) {
         step_recovery(state, sensor, &eff_cmd, out_cmd);
     } else {

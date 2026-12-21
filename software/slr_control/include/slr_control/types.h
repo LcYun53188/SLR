@@ -39,6 +39,30 @@ typedef enum {
     SLR_MODE_RECOVERY = 5
 } SlrMode;
 
+/** Chassis yaw coordination mode during SLR_MODE_MOVE. */
+typedef enum {
+    SLR_CHASSIS_INDEPENDENT = 0,   /* Legacy: chassis yaw_rate independent of gimbal */
+    SLR_CHASSIS_FOLLOW_GIMBAL = 1, /* Gimbal turns first; chassis follows yaw_joint to offset */
+    SLR_CHASSIS_SPIN = 2           /* Spin in place or moving spin while gimbal holds world heading */
+} SlrChassisMode;
+
+/** Sub-states for Spacebar jump FSM inside SLR_MODE_STAND / SLR_MODE_MOVE. */
+typedef enum {
+    SLR_JUMP_IDLE = 0,
+    SLR_JUMP_CROUCH = 1,
+    SLR_JUMP_THRUST = 2,
+    SLR_JUMP_AIRBORNE = 3,
+    SLR_JUMP_LANDING = 4
+} SlrJumpPhase;
+
+/** Sub-states for B-key step-climb / curb-mount FSM. */
+typedef enum {
+    SLR_CLIMB_IDLE = 0,
+    SLR_CLIMB_MOUNT = 1,   /* Hold B + W: raise legs high & push chassis belly onto step */
+    SLR_CLIMB_RETRACT = 2, /* Release B: tuck legs to max ground clearance, then swing under chassis */
+    SLR_CLIMB_STAND = 3    /* Soft torque-blend into standard LQR stand-up on step */
+} SlrClimbPhase;
+
 /** Sub-states for SLR_MODE_RECOVERY (minimal-travel ground stand-up & supine flip). */
 typedef enum {
     SLR_REC_IDLE = 0,
@@ -77,6 +101,10 @@ typedef struct {
     double target_gimbal_yaw_rad;     /* Gimbal yaw target [rad] (world or chassis frame) */
     double target_gimbal_pitch_rad;   /* Gimbal pitch target [rad] (world or chassis frame) */
     uint8_t gimbal_world_frame;       /* 1: world-frame stabilization, 0: chassis-frame hold */
+    SlrChassisMode chassis_mode;      /* 0: independent, 1: follow gimbal, 2: spin */
+    uint8_t jump_trigger;             /* Rising edge triggers jump FSM when grounded */
+    double chassis_follow_offset_rad; /* Relative yaw offset for free-look gimbal (chassis does not follow) */
+    uint8_t climb_trigger;            /* 1: Hold B to mount step, 0: release to retract & stand */
 } SlrUserCommand;
 
 /** Actuator torque commands output by slr_control (SI units). */
