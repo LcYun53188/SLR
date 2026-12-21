@@ -27,6 +27,8 @@ import mujoco
 import numpy as np
 
 from slr_bridge import (
+    SLR_CHASSIS_FOLLOW_GIMBAL,
+    SLR_CHASSIS_SPIN,
     SLR_MODE_MOVE,
     SLR_MODE_RECOVERY,
     SLR_MODE_SAFE_STOP,
@@ -40,6 +42,7 @@ from verify_headless import init_prone_pose, init_supine_pose
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCENE_XML = ROOT_DIR / "slr_description" / "mjcf" / "scene.xml"
+TERRAIN_SCENE_XML = ROOT_DIR / "slr_description" / "mjcf" / "scene_terrain.xml"
 LOOP_NAMES = ("left_loop1", "left_loop2", "right_loop1", "right_loop2")
 
 
@@ -173,6 +176,7 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
         demo_cycle=bool(args.demo_cycle),
         delay_ms=int(args.delay_ms),
         reset_pose=args.init_pose,
+        terrain_scene=(args.scene == "terrain"),
     )
     panel_plugin = SlrControlPanelPlugin(panel_state)
 
@@ -204,8 +208,9 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
             daemon=True,
         ).start()
 
+    scene_xml_path = TERRAIN_SCENE_XML if args.scene == "terrain" else SCENE_XML
     with launch_passive.launch(cfg, plugins=[studio_app.App(), panel_plugin]) as handle:
-        handle.set_model(model, path=str(SCENE_XML), data=data)
+        handle.set_model(model, path=str(scene_xml_path), data=data)
 
         x_start = float(data.qpos[0])
         step_idx = 0
@@ -236,13 +241,21 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                     reset_pose = panel_state.reset_pose
                     panel_state.reset_requested = False
                     target_mode = panel_state.target_mode
+                    chassis_mode = panel_state.chassis_mode
                     target_vx = panel_state.target_vx_mps
-                    target_wz = panel_state.target_yaw_rate_radps
+                    target_wz = (
+                        panel_state.spin_rate_radps
+                        if chassis_mode == SLR_CHASSIS_SPIN
+                        else panel_state.target_yaw_rate_radps
+                    )
                     target_l0 = panel_state.target_l0_m
                     target_roll = panel_state.target_roll_rad
                     target_gyaw = panel_state.target_gimbal_yaw_rad
                     target_gpitch = panel_state.target_gimbal_pitch_rad
+                    follow_offset = panel_state.chassis_follow_offset_rad
                     gimbal_world_frame = panel_state.gimbal_world_frame
+                    jump_trigger = panel_state.jump_trigger
+                    climb_trigger = panel_state.climb_trigger
                     demo_cycle = panel_state.demo_cycle
                     delay_ms = panel_state.delay_ms
                     push_force = panel_state.push_force_n
@@ -282,6 +295,21 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                         init_prone_pose(model, data, hip_angle_rad=-1.25, settle_s=0.25)
                     elif reset_pose == "supine":
                         init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
+                    elif reset_pose == "spawn_slope":
+                        mujoco.mj_resetDataKeyframe(model, data, 0)
+                        data.qpos[0] = 0.0
+                        data.qpos[1] = 0.0
+                        mujoco.mj_forward(model, data)
+                    elif reset_pose == "spawn_washboard":
+                        mujoco.mj_resetDataKeyframe(model, data, 0)
+                        data.qpos[0] = 0.0
+                        data.qpos[1] = 2.20
+                        mujoco.mj_forward(model, data)
+                    elif reset_pose == "spawn_steps":
+                        mujoco.mj_resetDataKeyframe(model, data, 0)
+                        data.qpos[0] = 0.0
+                        data.qpos[1] = -2.20
+                        mujoco.mj_forward(model, data)
                     else:
                         mujoco.mj_resetDataKeyframe(model, data, 0)
                         mujoco.mj_forward(model, data)
@@ -318,6 +346,10 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                 ucmd.target_gimbal_yaw_rad = target_gyaw
                 ucmd.target_gimbal_pitch_rad = target_gpitch
                 ucmd.gimbal_world_frame = 1 if gimbal_world_frame else 0
+                ucmd.chassis_mode = chassis_mode
+                ucmd.jump_trigger = 1 if jump_trigger else 0
+                ucmd.chassis_follow_offset_rad = follow_offset
+                ucmd.climb_trigger = 1 if climb_trigger else 0
 
                 applied_tau, raw_cmd = bridge.step(sensor, ucmd)
                 data.ctrl[:] = applied_tau
@@ -379,7 +411,19 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                     with panel_state.lock:
                         panel_state.sim_time_s = float(data.time)
                         panel_state.active_mode = int(raw_cmd.active_mode)
+                        # Fallen safety sync: if controller dropped to limp SAFE_STOP during STAND/MOVE, sync UI target_mode
+                        if (
+                            panel_state.active_mode == SLR_MODE_SAFE_STOP
+                            and panel_state.target_mode in (SLR_MODE_STAND, SLR_MODE_MOVE)
+                        ):
+                            panel_state.target_mode = SLR_MODE_SAFE_STOP
+                            panel_state.target_vx_mps = 0.0
+                            panel_state.target_yaw_rate_radps = 0.0
                         panel_state.rec_phase = int(bridge.state.rec_phase)
+                        panel_state.jump_phase = int(bridge.state.jump_phase)
+                        panel_state.climb_phase = int(bridge.state.climb_phase)
+                        panel_state.roll_bank_rad = float(bridge.state.roll_bank_filt_rad)
+                        panel_state.slope_tau_ff_nm = float(bridge.state.slope_tau_ff_nm)
                         gy_w, gp_w, _ = quat_wxyz_to_euler_zyx(sensor.gimbal_imu_quat)
                         if panel_state.active_mode == SLR_MODE_RECOVERY:
                             panel_state.target_l0_m = 0.135
@@ -395,6 +439,9 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                         panel_state.yaw_rad = yaw
                         panel_state.gimbal_yaw_world_rad = gy_w
                         panel_state.gimbal_pitch_world_rad = gp_w
+                        panel_state.gimbal_rel_yaw_rad = math.atan2(
+                            math.sin(float(sensor.joint_pos[6])), math.cos(float(sensor.joint_pos[6]))
+                        )
                         panel_state.dx_start_mm = (float(data.qpos[0]) - x_start) * 1000.0
                         panel_state.vx_est_mps = float(bridge.state.est.vx_est_mps)
                         panel_state.fn_left_n = float(bridge.state.est.fn_left_n)
@@ -450,7 +497,7 @@ def run_classic(model, data, bridge: SlrControlBridge, args) -> int:
             state["roll_ref"] = float(np.clip(state["roll_ref"] + 0.03, -0.15, 0.15))
         elif ch == "P":
             state["push_steps"] = 100
-        elif ch == " ":
+        elif ch == "X":
             state["mode"] = SLR_MODE_SAFE_STOP if state["mode"] == SLR_MODE_STAND else SLR_MODE_STAND
         elif ch == "R":
             state["reset_req"] = True
@@ -518,11 +565,18 @@ def main() -> int:
         default="home",
         help="Initial robot pose (prone_rear, prone_front, or supine for self-righting recovery)",
     )
+    parser.add_argument(
+        "--scene",
+        choices=("flat", "terrain"),
+        default="flat",
+        help="Scene to load: 'flat' (scene.xml) or 'terrain' (scene_terrain.xml with slope, washboard, stairs)",
+    )
     parser.add_argument("--demo-cycle", action="store_true", help="Auto-cycle leg length + periodic push")
     parser.add_argument("--smoke-test", action="store_true", help="Run headless dry-run verifying plugin + 200 steps")
     args = parser.parse_args()
 
-    model = mujoco.MjModel.from_xml_path(str(SCENE_XML))
+    scene_path = TERRAIN_SCENE_XML if args.scene == "terrain" else SCENE_XML
+    model = mujoco.MjModel.from_xml_path(str(scene_path))
     data = mujoco.MjData(model)
     if args.init_pose == "prone_rear":
         init_prone_pose(model, data, hip_angle_rad=1.45, settle_s=0.25)
