@@ -15,6 +15,10 @@
     <material name="mat_platform" rgba="0.24 0.44 0.62 1" specular="0.2" shininess="0.2"/>
     <material name="mat_washboard" rgba="0.82 0.54 0.16 1" specular="0.2" shininess="0.2"/>
     <material name="mat_steps" rgba="0.36 0.64 0.46 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_curb_60" rgba="0.28 0.68 0.58 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_curb_90" rgba="0.24 0.62 0.78 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_curb_120" rgba="0.86 0.64 0.22 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_curb_150" rgba="0.82 0.36 0.28 1" specular="0.2" shininess="0.2"/>
   </asset>
   <worldbody>
     <light pos="2.0 0 4.5" dir="0 0 -1" directional="true"/>
@@ -62,5 +66,19 @@
           material="mat_steps" friction="1.0 0.005 0.0001"/>
     <geom name="step_exit_ramp" type="box" pos="4.40 -2.20 0.035" euler="0 0.14 0"
           size="0.42 0.70 0.02" material="mat_slope" friction="1.0 0.005 0.0001"/>
+
+    <!-- =================================================================== -->
+    <!-- Lane 4 (x = 1.60..2.80 m): Standalone Multi-Height Curbs            -->
+    <!--   60 mm (y=-4.2) / 90 mm (y=-5.6) / 120 mm (y=-7.0) / 150 mm (y=-8.4) -->
+    <!--   Approach along +X from flat ground (x < 1.60 m) for climb/mount tests -->
+    <!-- =================================================================== -->
+    <geom name="curb_60mm" type="box" pos="2.20 -4.20 0.030" size="0.60 0.55 0.030"
+          material="mat_curb_60" friction="1.0 0.005 0.0001"/>
+    <geom name="curb_90mm" type="box" pos="2.20 -5.60 0.045" size="0.60 0.55 0.045"
+          material="mat_curb_90" friction="1.0 0.005 0.0001"/>
+    <geom name="curb_120mm" type="box" pos="2.20 -7.00 0.060" size="0.60 0.55 0.060"
+          material="mat_curb_120" friction="1.0 0.005 0.0001"/>
+    <geom name="curb_150mm" type="box" pos="2.20 -8.40 0.075" size="0.60 0.55 0.075"
+          material="mat_curb_150" friction="1.0 0.005 0.0001"/>
   </worldbody>
 </mujoco>
