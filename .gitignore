@@ -32,3 +32,6 @@ release_assets/
 ~$*
 *.SLDASM.bak
 *.SLDPRT.bak
+
+# External reference repositories (cloned locally for study)
+references/
