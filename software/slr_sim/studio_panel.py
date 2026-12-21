@@ -56,7 +56,7 @@ class SlrPanelState:
     chassis_mode: int = SLR_CHASSIS_FOLLOW_GIMBAL
     target_vx_mps: float = 0.0
     target_yaw_rate_radps: float = 0.0
-    spin_rate_radps: float = 2.80
+    spin_rate_radps: float = 3.50
     target_l0_m: float = 0.175
     target_roll_rad: float = 0.0
     target_gimbal_yaw_rad: float = 0.0
@@ -66,8 +66,8 @@ class SlrPanelState:
     jump_trigger: bool = False
     climb_trigger: bool = False
     keyboard_enabled: bool = True
-    kb_vx_mps: float = 0.80
-    kb_yaw_rate_radps: float = 1.80
+    kb_vx_mps: float = 1.20
+    kb_yaw_rate_radps: float = 2.40
     kb_gpitch_rate_radps: float = 1.20
     kb_l0_rate_mps: float = 0.12
     kb_roll_rate_radps: float = 0.35
@@ -512,15 +512,17 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 )
                 if st.kb_active_summary:
                     imgui.TextColored(imgui.Vec4(1.0, 0.85, 0.3, 1.0), f"Keys: {st.kb_active_summary}")
+                _, st.kb_vx_mps = imgui.SliderFloat("KB Speed [m/s]", st.kb_vx_mps, 0.40, 2.20, "%.2f")
+                _, st.kb_yaw_rate_radps = imgui.SliderFloat("KB Yaw [rad/s]", st.kb_yaw_rate_radps, 0.50, 4.00, "%.2f")
 
-            _, st.target_vx_mps = imgui.SliderFloat("Vx [m/s]", st.target_vx_mps, -1.50, 1.50, "%+.2f")
+            _, st.target_vx_mps = imgui.SliderFloat("Vx [m/s]", st.target_vx_mps, -2.20, 2.20, "%+.2f")
             if st.chassis_mode == SLR_CHASSIS_SPIN:
                 _, st.spin_rate_radps = imgui.SliderFloat(
-                    "Spin Rate [rad/s]", st.spin_rate_radps, -4.00, 4.00, "%+.2f"
+                    "Spin Rate [rad/s]", st.spin_rate_radps, -5.00, 5.00, "%+.2f"
                 )
             elif st.chassis_mode == SLR_CHASSIS_INDEPENDENT:
                 _, st.target_yaw_rate_radps = imgui.SliderFloat(
-                    "Yaw Rate [rad/s]", st.target_yaw_rate_radps, -3.00, 3.00, "%+.2f"
+                    "Yaw Rate [rad/s]", st.target_yaw_rate_radps, -4.50, 4.50, "%+.2f"
                 )
             if imgui.Button("Stop (Vx=0, Wz=0)"):
                 st.target_vx_mps = 0.0

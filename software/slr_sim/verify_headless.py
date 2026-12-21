@@ -54,6 +54,7 @@ ALL_SCENARIOS = (
     "recovery_rear",
     "recovery_front",
     "recovery_supine",
+    "recovery_side",
     "move_cruise",
     "move_turn",
     "move_delay_2ms",
@@ -62,12 +63,15 @@ ALL_SCENARIOS = (
     "follow_gimbal",
     "spin_in_place",
     "jump",
+    "jump_forward",
     "spin_move",
     "bank_turn",
     "terrain_slope",
     "terrain_washboard",
     "terrain_steps",
     "terrain_step_climb",
+    "terrain_curb_60mm",
+    "terrain_curb_90mm",
     "fallen_limp_hold_r",
 )
 
@@ -181,7 +185,7 @@ def run_scenario(
     delay_ms: int = 0,
 ) -> dict:
     if duration_s is None:
-        if scenario == "recovery_supine":
+        if scenario in ("recovery_supine", "recovery_side"):
             duration_s = 8.0
         elif scenario == "terrain_slope":
             duration_s = 7.5
@@ -189,12 +193,14 @@ def run_scenario(
             duration_s = 8.0
         elif scenario in ("terrain_washboard", "terrain_steps"):
             duration_s = 6.5
-        elif scenario == "terrain_step_climb":
-            duration_s = 8.0
+        elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm"):
+            duration_s = 8.5 if scenario in ("terrain_curb_60mm", "terrain_curb_90mm") else 8.0
         elif scenario.startswith(("move_", "recovery_", "gimbal_", "follow_", "spin_", "bank_")):
             duration_s = 6.0
         elif scenario == "jump":
             duration_s = 4.5
+        elif scenario == "jump_forward":
+            duration_s = 5.5
         else:
             duration_s = 5.0
 
@@ -207,6 +213,8 @@ def run_scenario(
         init_prone_pose(model, data, hip_angle_rad=-1.25, settle_s=0.25)
     elif scenario == "recovery_supine":
         init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
+    elif scenario == "recovery_side":
+        init_supine_pose(model, data, roll_rad=0.5 * math.pi - 0.08, settle_s=0.35)
     elif scenario == "terrain_washboard":
         mujoco.mj_resetDataKeyframe(model, data, 0)
         data.qpos[0] = 0.0
@@ -216,6 +224,16 @@ def run_scenario(
         mujoco.mj_resetDataKeyframe(model, data, 0)
         data.qpos[0] = 0.65 if scenario == "terrain_step_climb" else 0.40
         data.qpos[1] = -2.20
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_curb_60mm":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.50
+        data.qpos[1] = -4.20
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_curb_90mm":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.50
+        data.qpos[1] = -5.60
         mujoco.mj_forward(model, data)
     else:
         mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -308,7 +326,7 @@ def run_scenario(
             else:
                 l0_ref = 0.195
         elif scenario == "fallen_limp_hold_r":
-            l0_ref = 0.135
+            l0_ref = 0.125
             if t < 0.8:
                 # Fallen & user requests STAND -> must stay limp SAFE_STOP (zero torque)
                 mode = SLR_MODE_STAND
@@ -326,7 +344,7 @@ def run_scenario(
                 mode = SLR_MODE_STAND
         elif is_recovery:
             mode = SLR_MODE_RECOVERY
-            l0_ref = 0.135
+            l0_ref = 0.125
         elif scenario in ("move_cruise", "move_delay_2ms"):
             mode = SLR_MODE_MOVE
             if 0.6 <= t < 3.0:
@@ -393,6 +411,18 @@ def run_scenario(
             # Hold Space for 0.40s to crouch & hold charge, then release at t=1.40s to launch
             if 1.0 <= t < 1.40:
                 jump_trig = 1
+        elif scenario == "jump_forward":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            l0_ref = 0.175
+            # Accelerate to 1.0 m/s, pre-lean crouch at t=1.40..1.75s, launch forward, land & brake smoothly
+            if t < 2.60:
+                vx_ref = 1.00
+            else:
+                vx_ref = 0.0
+            if 1.40 <= t < 1.75:
+                jump_trig = 1
         elif scenario == "spin_move":
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_SPIN
@@ -445,12 +475,34 @@ def run_scenario(
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
             g_world = 1
-            if 0.3 <= t < 1.65:
-                # Hold B + W to raise legs & mount chassis onto step
+            if 0.3 <= t < 2.65:
+                # Hold B + W to raise legs & mount chassis onto 35mm step
                 climb_trig = 1
-                vx_ref = 0.6
+                vx_ref = 0.45
             else:
                 # Release B: max-clearance tuck -> swing under chassis -> soft-blend stand
+                climb_trig = 0
+                vx_ref = 0.0
+        elif scenario == "terrain_curb_60mm":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.3 <= t < 2.55:
+                # Hold B + W at 1.0 m/s into 60mm curb -> auto-mount triggers retract & stand (no recovery)
+                climb_trig = 1
+                vx_ref = 1.00
+            else:
+                climb_trig = 0
+                vx_ref = 0.0
+        elif scenario == "terrain_curb_90mm":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.3 <= t < 3.5:
+                # Hold B + W at 1.0 m/s into 90mm curb -> auto-mount + 2-stage retract + stand pull-in
+                climb_trig = 1
+                vx_ref = 1.00
+            else:
                 climb_trig = 0
                 vx_ref = 0.0
 
@@ -555,6 +607,8 @@ def run_scenario(
         check_fall = (
             ((not is_recovery) or (rec_settle_time_s is not None and t >= rec_settle_time_s + 0.3))
             and (scenario != "terrain_step_climb" or t >= 6.5)
+            and (scenario != "terrain_curb_60mm" or t >= 3.5)
+            and (scenario != "terrain_curb_90mm" or t >= 3.5)
         )
         if check_fall:
             chassis_hit_floor = False
@@ -729,7 +783,9 @@ def run_scenario(
             and max_loop_overall < 1.0
         )
     elif is_recovery:
-        if scenario == "recovery_supine":
+        if scenario == "recovery_side":
+            max_dx_limit = 0.50
+        elif scenario == "recovery_supine":
             max_dx_limit = 0.40
         else:
             max_dx_limit = 0.18
@@ -738,13 +794,13 @@ def run_scenario(
             and not nan_detected
             and fault_count == 0
             and rec_settle_time_s is not None
-            and (scenario == "recovery_supine" or self_collision_steps == 0)
+            and (scenario in ("recovery_supine", "recovery_side") or self_collision_steps == 0)
             and max_x_excursion_m < max_dx_limit
             and pitch_rms < 0.03
             and roll_rms < 0.03
             and l0_rms_mm < 5.0
             and max_ss_ratio < 0.70
-            and max_loop_overall < (1.5 if scenario == "recovery_supine" else 1.0)
+            and max_loop_overall < (1.5 if scenario in ("recovery_supine", "recovery_side") else 1.0)
         )
     elif scenario == "gimbal_stab":
         passed = (
@@ -800,6 +856,23 @@ def run_scenario(
             and not nan_detected
             and fault_count == 0
             and jump_apex_gain_m > 0.04
+            and post_pitch_rms < 0.04
+            and max_loop_overall < 1.20
+        )
+    elif scenario == "jump_forward":
+        pre_z = float(np.mean(base_z_hist[:n_valid][(t_h >= 0.8) & (t_h < 1.3)])) if np.any(t_h >= 0.8) else 0.22
+        jump_apex_gain_m = float(np.max(base_z_hist[:n_valid][(t_h >= 1.7) & (t_h < 2.6)]) - pre_z)
+        x_at_launch = float(x_h[int(min(n_valid - 1, round(1.75 / dt)))])
+        x_at_land = float(x_h[int(min(n_valid - 1, round(2.35 / dt)))])
+        jump_forward_dx_m = x_at_land - x_at_launch
+        post_mask = t_h >= 3.5
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and jump_apex_gain_m > 0.045
+            and jump_forward_dx_m > 0.25
             and post_pitch_rms < 0.04
             and max_loop_overall < 1.20
         )
@@ -883,6 +956,34 @@ def run_scenario(
             and final_x_m > 1.25
             and post_pitch_rms < 0.04
             and max_loop_overall < 1.20
+        )
+    elif scenario == "terrain_curb_60mm":
+        post_mask = t_h >= 7.8
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and final_x_m > 1.68
+            and final_z_m > 0.12
+            and post_pitch_rms < 0.04
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_curb_90mm":
+        post_mask = t_h >= 4.0
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and 1.68 < final_x_m < 2.75
+            and final_z_m > 0.18
+            and post_pitch_rms < 0.04
+            and max_loop_overall < 1.50
         )
     elif scenario in ("move_cruise", "move_delay_2ms"):
         passed = (
@@ -988,6 +1089,10 @@ def run_scenario(
         rep["spin_gimbal_yaw_rms_rad"] = round(spin_gyaw_rms, 5)
     if scenario == "jump":
         rep["jump_apex_gain_m"] = round(jump_apex_gain_m, 4)
+        rep["airborne_ticks"] = airborne_ticks
+    if scenario == "jump_forward":
+        rep["jump_apex_gain_m"] = round(jump_apex_gain_m, 4)
+        rep["jump_forward_dx_m"] = round(jump_forward_dx_m, 4)
         rep["airborne_ticks"] = airborne_ticks
     if scenario == "spin_move":
         rep["spin_wz_mean_radps"] = round(spin_wz_mean, 4)

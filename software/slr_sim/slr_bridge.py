@@ -114,6 +114,8 @@ class SlrSensorFrame(ctypes.Structure):
         ("gimbal_imu_quat", ctypes.c_double * 4),
         ("gimbal_imu_gyro", ctypes.c_double * 3),
         ("gimbal_imu_valid", ctypes.c_uint8),
+        ("joint_torque", ctypes.c_double * SLR_ACT_COUNT),
+        ("joint_torque_valid", ctypes.c_uint8),
     ]
 
 
@@ -158,59 +160,36 @@ class SlrEstimatorState(ctypes.Structure):
         ("on_cnt_left", ctypes.c_uint16),
         ("off_cnt_right", ctypes.c_uint16),
         ("on_cnt_right", ctypes.c_uint16),
+        ("vx_body_est_mps", ctypes.c_double),
+        ("ax_bias_est_mps2", ctypes.c_double),
+        ("kf_p00", ctypes.c_double),
+        ("kf_p01", ctypes.c_double),
+        ("kf_p11", ctypes.c_double),
+        ("prev_dl0_l", ctypes.c_double),
+        ("prev_dl0_r", ctypes.c_double),
+        ("prev_dtheta_l", ctypes.c_double),
+        ("prev_dtheta_r", ctypes.c_double),
+        ("ddl0_l_filt", ctypes.c_double),
+        ("ddl0_r_filt", ctypes.c_double),
+        ("ddtheta_l_filt", ctypes.c_double),
+        ("ddtheta_r_filt", ctypes.c_double),
+        ("slip_detected", ctypes.c_uint8),
     ]
 
 
-class SlrControllerState(ctypes.Structure):
+class SlrControllerTelemetry(ctypes.Structure):
+    """ABI-safe read-only telemetry mirror of C SlrControllerTelemetry."""
+
     _fields_ = [
-        ("dt_s", ctypes.c_double),
         ("mode", ctypes.c_int),
-        ("initialized", ctypes.c_uint8),
-        ("stand_ref_latched", ctypes.c_uint8),
-        ("x0_m", ctypes.c_double),
-        ("yaw0_rad", ctypes.c_double),
-        ("l0_cmd_m", ctypes.c_double),
-        ("theta_trim_rad", ctypes.c_double),
-        ("vx_cmd_mps", ctypes.c_double),
-        ("yaw_rate_cmd_radps", ctypes.c_double),
-        ("prev_f0_l_n", ctypes.c_double),
-        ("prev_tp_l_nm", ctypes.c_double),
-        ("prev_f0_r_n", ctypes.c_double),
-        ("prev_tp_r_nm", ctypes.c_double),
-        ("was_airborne", ctypes.c_uint8),
-        ("est", SlrEstimatorState),
         ("rec_phase", ctypes.c_int),
-        ("rec_phase_time_s", ctypes.c_double),
-        ("rec_hip_ref_rad", ctypes.c_double),
-        ("rec_hip_vel_radps", ctypes.c_double),
-        ("rec_hip_target_rad", ctypes.c_double),
-        ("rec_delta_ref_rad", ctypes.c_double),
-        ("rec_wheel_l0_rad", ctypes.c_double),
-        ("rec_wheel_r0_rad", ctypes.c_double),
-        ("rec_ready_ticks", ctypes.c_uint16),
-        ("rec_flip_side", ctypes.c_int),
-        ("rec_upright_ticks", ctypes.c_uint16),
-        ("rec_blend_tau", ctypes.c_double * SLR_ACT_COUNT),
-        ("rec_l0_override_active", ctypes.c_uint8),
-        ("rec_auto_takeover", ctypes.c_uint8),
-        ("rec_auto_stable_ticks", ctypes.c_uint16),
-        ("last_user_l0_m", ctypes.c_double),
-        ("last_user_l0_valid", ctypes.c_uint8),
         ("jump_phase", ctypes.c_int),
-        ("jump_phase_time_s", ctypes.c_double),
-        ("jump_cooldown_s", ctypes.c_double),
-        ("jump_prev_trigger", ctypes.c_uint8),
-        ("jump_pre_l0_m", ctypes.c_double),
+        ("climb_phase", ctypes.c_int),
+        ("l0_cmd_m", ctypes.c_double),
+        ("vx_cmd_mps", ctypes.c_double),
         ("roll_bank_filt_rad", ctypes.c_double),
         ("slope_tau_ff_nm", ctypes.c_double),
-        ("climb_phase", ctypes.c_int),
-        ("climb_phase_time_s", ctypes.c_double),
-        ("climb_tuck_done", ctypes.c_uint8),
-        ("climb_hip_ref_rad", ctypes.c_double),
-        ("climb_hip_target_rad", ctypes.c_double),
-        ("climb_delta_ref_rad", ctypes.c_double),
-        ("climb_blend_tau", ctypes.c_double * SLR_ACT_COUNT),
-        ("climb_ready_ticks", ctypes.c_uint16),
+        ("est", SlrEstimatorState),
     ]
 
 
@@ -223,6 +202,7 @@ class SlrLegKinematics(ctypes.Structure):
         ("dl0_mps", ctypes.c_double),
         ("dphi0_radps", ctypes.c_double),
         ("q_knee_rad", ctypes.c_double),
+        ("dq_knee_radps", ctypes.c_double),
         ("jac", (ctypes.c_double * 2) * 2),
         ("valid", ctypes.c_uint8),
     ]
@@ -252,8 +232,11 @@ class SlrControlBridge:
         self.decimation = max(1, int(round(self.control_dt_s / self.sim_dt_s)))
         self.delay_steps = max(0, int(delay_steps))
 
-        self.state = SlrControllerState()
-        self.lib.slr_controller_init(ctypes.byref(self.state), ctypes.c_double(self.control_dt_s))
+        state_bytes = int(self.lib.slr_controller_state_size())
+        self._state_buf = ctypes.create_string_buffer(state_bytes)
+        self.state = SlrControllerTelemetry()
+        self.lib.slr_controller_init(self._state_buf, ctypes.c_double(self.control_dt_s))
+        self.lib.slr_controller_get_telemetry(self._state_buf, ctypes.byref(self.state))
 
         self._step_counter = 0
         self._last_cmd = SlrControlCmd()
@@ -263,14 +246,23 @@ class SlrControlBridge:
         )
 
     def _bind_signatures(self) -> None:
-        self.lib.slr_controller_init.argtypes = [ctypes.POINTER(SlrControllerState), ctypes.c_double]
+        self.lib.slr_controller_state_size.argtypes = []
+        self.lib.slr_controller_state_size.restype = ctypes.c_size_t
+
+        self.lib.slr_controller_get_telemetry.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(SlrControllerTelemetry),
+        ]
+        self.lib.slr_controller_get_telemetry.restype = None
+
+        self.lib.slr_controller_init.argtypes = [ctypes.c_void_p, ctypes.c_double]
         self.lib.slr_controller_init.restype = None
 
-        self.lib.slr_controller_reset.argtypes = [ctypes.POINTER(SlrControllerState)]
+        self.lib.slr_controller_reset.argtypes = [ctypes.c_void_p]
         self.lib.slr_controller_reset.restype = None
 
         self.lib.slr_controller_step.argtypes = [
-            ctypes.POINTER(SlrControllerState),
+            ctypes.c_void_p,
             ctypes.POINTER(SlrSensorFrame),
             ctypes.POINTER(SlrUserCommand),
             ctypes.POINTER(SlrControlCmd),
@@ -296,7 +288,8 @@ class SlrControlBridge:
         self.lib.slr_leg_vmc.restype = None
 
     def reset(self) -> None:
-        self.lib.slr_controller_reset(ctypes.byref(self.state))
+        self.lib.slr_controller_reset(self._state_buf)
+        self.lib.slr_controller_get_telemetry(self._state_buf, ctypes.byref(self.state))
         self._step_counter = 0
         self._last_cmd = SlrControlCmd()
         self._delay_queue.clear()
@@ -352,6 +345,11 @@ class SlrControlBridge:
             frame.joint_pos[i] = float(read_sensor(f"{jname}_pos", 1)[0])
             frame.joint_vel[i] = float(read_sensor(f"{jname}_vel", 1)[0])
 
+        for i, aname in enumerate(ACTUATOR_NAMES):
+            aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aname)
+            frame.joint_torque[i] = float(data.actuator_force[aid])
+        frame.joint_torque_valid = 1
+
         gq = read_sensor("gimbal_imu_quat", 4)
         gg = read_sensor("gimbal_imu_gyro", 3)
         for i in range(4):
@@ -368,11 +366,12 @@ class SlrControlBridge:
         if self._step_counter % self.decimation == 0:
             out_cmd = SlrControlCmd()
             self.lib.slr_controller_step(
-                ctypes.byref(self.state),
+                self._state_buf,
                 ctypes.byref(sensor),
                 ctypes.byref(user_cmd),
                 ctypes.byref(out_cmd),
             )
+            self.lib.slr_controller_get_telemetry(self._state_buf, ctypes.byref(self.state))
             self._last_cmd = out_cmd
 
         self._step_counter += 1
