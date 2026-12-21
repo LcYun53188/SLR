@@ -30,6 +30,9 @@ from slr_bridge import (
     ACTUATOR_NAMES,
     RECOVERY_PHASE_NAMES,
     SLR_ACT_COUNT,
+    SLR_CHASSIS_FOLLOW_GIMBAL,
+    SLR_CHASSIS_INDEPENDENT,
+    SLR_CHASSIS_SPIN,
     SLR_MODE_MOVE,
     SLR_MODE_RECOVERY,
     SLR_MODE_STAND,
@@ -41,6 +44,7 @@ from slr_bridge import (
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCENE_XML = ROOT_DIR / "slr_description" / "mjcf" / "scene.xml"
+TERRAIN_SCENE_XML = ROOT_DIR / "slr_description" / "mjcf" / "scene_terrain.xml"
 RESULTS_DIR = ROOT_DIR / "slr_sim" / "results"
 LOOP_NAMES = ("left_loop1", "left_loop2", "right_loop1", "right_loop2")
 ALL_SCENARIOS = (
@@ -55,6 +59,16 @@ ALL_SCENARIOS = (
     "move_delay_2ms",
     "bump_liftoff",
     "gimbal_stab",
+    "follow_gimbal",
+    "spin_in_place",
+    "jump",
+    "spin_move",
+    "bank_turn",
+    "terrain_slope",
+    "terrain_washboard",
+    "terrain_steps",
+    "terrain_step_climb",
+    "fallen_limp_hold_r",
 )
 
 
@@ -169,18 +183,40 @@ def run_scenario(
     if duration_s is None:
         if scenario == "recovery_supine":
             duration_s = 8.0
-        elif scenario.startswith(("move_", "recovery_", "gimbal_")):
+        elif scenario == "terrain_slope":
+            duration_s = 7.5
+        elif scenario == "fallen_limp_hold_r":
+            duration_s = 8.0
+        elif scenario in ("terrain_washboard", "terrain_steps"):
+            duration_s = 6.5
+        elif scenario == "terrain_step_climb":
+            duration_s = 8.0
+        elif scenario.startswith(("move_", "recovery_", "gimbal_", "follow_", "spin_", "bank_")):
             duration_s = 6.0
+        elif scenario == "jump":
+            duration_s = 4.5
         else:
             duration_s = 5.0
 
     data = mujoco.MjData(model)
     if scenario == "recovery_rear":
         init_prone_pose(model, data, hip_angle_rad=1.45, settle_s=0.25)
+    elif scenario == "fallen_limp_hold_r":
+        init_prone_pose(model, data, hip_angle_rad=1.45, settle_s=0.25)
     elif scenario == "recovery_front":
         init_prone_pose(model, data, hip_angle_rad=-1.25, settle_s=0.25)
     elif scenario == "recovery_supine":
         init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
+    elif scenario == "terrain_washboard":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.0
+        data.qpos[1] = 2.20
+        mujoco.mj_forward(model, data)
+    elif scenario in ("terrain_steps", "terrain_step_climb"):
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.65 if scenario == "terrain_step_climb" else 0.40
+        data.qpos[1] = -2.20
+        mujoco.mj_forward(model, data)
     else:
         mujoco.mj_resetDataKeyframe(model, data, 0)
         mujoco.mj_forward(model, data)
@@ -207,6 +243,7 @@ def run_scenario(
         model.geom("right_wheel_col").id,
     }
 
+    y_start = float(data.qpos[1])
     x_start = float(data.qpos[0])
     t_hist = np.zeros(n_steps)
     pitch_hist = np.zeros(n_steps)
@@ -227,6 +264,9 @@ def run_scenario(
     rec_phase_hist = np.zeros(n_steps, dtype=np.int32)
     g_yaw_w_hist = np.zeros(n_steps)
     g_pitch_w_hist = np.zeros(n_steps)
+    g_yaw_rel_hist = np.zeros(n_steps)
+    g_yaw_ref_hist = np.zeros(n_steps)
+    base_z_hist = np.zeros(n_steps)
     tau_hist = np.zeros((n_steps, SLR_ACT_COUNT))
     loop_res_hist = np.zeros(n_steps)
     max_loop_per_name = {k: 0.0 for k in LOOP_NAMES}
@@ -241,15 +281,24 @@ def run_scenario(
     rec_settle_time_s: float | None = None
     n_valid = 0
 
-    is_recovery = scenario.startswith("recovery_")
+    is_recovery = scenario.startswith("recovery_") or scenario == "fallen_limp_hold_r"
+    hold_r_limp_ok = True
+    hold_r_abort_ok = True
+    hold_r_settled_ticks = 0
+    hold_r_handed_off = False
 
     for k in range(n_steps):
         t = k * dt
 
         mode = SLR_MODE_STAND
+        chassis_mode = SLR_CHASSIS_INDEPENDENT
         l0_ref = 0.175
         vx_ref = 0.0
         wz_ref = 0.0
+        g_yaw_ref = 0.0
+        g_world = 0
+        jump_trig = 0
+        climb_trig = 0
 
         if scenario == "stand":
             if t < 1.8:
@@ -258,6 +307,23 @@ def run_scenario(
                 l0_ref = 0.145
             else:
                 l0_ref = 0.195
+        elif scenario == "fallen_limp_hold_r":
+            l0_ref = 0.135
+            if t < 0.8:
+                # Fallen & user requests STAND -> must stay limp SAFE_STOP (zero torque)
+                mode = SLR_MODE_STAND
+            elif t < 1.4:
+                # Hold R briefly (0.6s, before standing up)
+                mode = SLR_MODE_RECOVERY
+            elif t < 2.0:
+                # Release R early -> must return to limp SAFE_STOP (zero torque)
+                mode = 0  # SLR_MODE_SAFE_STOP
+            elif not hold_r_handed_off:
+                # Hold R continuously until settled upright
+                mode = SLR_MODE_RECOVERY
+            else:
+                # Handed off to STAND after full recovery
+                mode = SLR_MODE_STAND
         elif is_recovery:
             mode = SLR_MODE_RECOVERY
             l0_ref = 0.135
@@ -286,6 +352,7 @@ def run_scenario(
                 vx_ref = 0.0
         elif scenario == "gimbal_stab":
             mode = SLR_MODE_MOVE
+            g_world = 1
             if 0.5 <= t < 2.5:
                 vx_ref = 0.8
                 wz_ref = 1.5
@@ -298,6 +365,94 @@ def run_scenario(
                 vx_ref = 0.0
                 wz_ref = 0.0
                 l0_ref = 0.175
+        elif scenario == "follow_gimbal":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.5 <= t < 2.5:
+                g_yaw_ref = 1.2
+                vx_ref = 0.6
+            elif 2.5 <= t < 4.5:
+                g_yaw_ref = -0.8
+                vx_ref = 0.6
+            else:
+                g_yaw_ref = -0.8
+                vx_ref = 0.0
+        elif scenario == "spin_in_place":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_SPIN
+            g_world = 1
+            g_yaw_ref = 0.0
+            wz_ref = 2.8 if 0.5 <= t < 4.8 else 0.0
+            if t >= 4.8:
+                chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+        elif scenario == "jump":
+            mode = SLR_MODE_STAND
+            g_world = 1
+            l0_ref = 0.175
+            # Hold Space for 0.40s to crouch & hold charge, then release at t=1.40s to launch
+            if 1.0 <= t < 1.40:
+                jump_trig = 1
+        elif scenario == "spin_move":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_SPIN
+            g_world = 1
+            g_yaw_ref = 0.0
+            wz_ref = 2.6 if 0.5 <= t < 4.8 else 0.0
+            vx_ref = 0.6 if 0.8 <= t < 4.5 else 0.0
+            if t >= 4.8:
+                chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+        elif scenario == "bank_turn":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            if 0.5 <= t < 2.5:
+                vx_ref = 1.0
+                wz_ref = 1.5
+            elif 2.8 <= t < 4.8:
+                vx_ref = 1.0
+                wz_ref = -1.5
+            else:
+                vx_ref = 0.0
+                wz_ref = 0.0
+        elif scenario == "terrain_slope":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.4 <= t < 2.6:
+                vx_ref = 0.8
+            elif 2.6 <= t < 4.8:
+                # Hold position on the 12-deg slope for 2.2s (anti-rollback test)
+                vx_ref = 0.0
+            elif 4.8 <= t < 6.8:
+                vx_ref = 0.8
+            else:
+                vx_ref = 0.0
+        elif scenario == "terrain_washboard":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            vx_ref = 0.9 if 0.4 <= t < 5.6 else 0.0
+        elif scenario == "terrain_steps":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            vx_ref = 0.6 if 0.4 <= t < 4.6 else 0.0
+            # Jump 1 onto 35 mm step (x=1.20m), Jump 2 onto 70 mm step (x=2.00m)
+            if (1.65 <= t < 1.95) or (3.15 <= t < 3.45):
+                jump_trig = 1
+        elif scenario == "terrain_step_climb":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.3 <= t < 1.65:
+                # Hold B + W to raise legs & mount chassis onto step
+                climb_trig = 1
+                vx_ref = 0.6
+            else:
+                # Release B: max-clearance tuck -> swing under chassis -> soft-blend stand
+                climb_trig = 0
+                vx_ref = 0.0
 
         data.xfrc_applied[base_id, :] = 0.0
         if scenario == "push" and 2.0 <= t < 2.1:
@@ -310,11 +465,27 @@ def run_scenario(
         ucmd.target_yaw_rate_radps = wz_ref
         ucmd.target_leg_length_m = l0_ref
         ucmd.target_roll_rad = 0.0
-        ucmd.target_gimbal_yaw_rad = 0.0
+        ucmd.target_gimbal_yaw_rad = g_yaw_ref
         ucmd.target_gimbal_pitch_rad = 0.0
-        ucmd.gimbal_world_frame = 1 if scenario == "gimbal_stab" else 0
+        ucmd.gimbal_world_frame = g_world
+        ucmd.chassis_mode = chassis_mode
+        ucmd.jump_trigger = jump_trig
+        ucmd.chassis_follow_offset_rad = 0.0
+        ucmd.climb_trigger = climb_trig
 
         applied_tau, raw_cmd = bridge.step(sensor, ucmd)
+        if scenario == "fallen_limp_hold_r":
+            if t < 0.78 and (raw_cmd.active_mode != 0 or float(np.max(np.abs(applied_tau))) > 1e-6):
+                hold_r_limp_ok = False
+            if 1.42 <= t < 1.98 and (raw_cmd.active_mode != 0 or float(np.max(np.abs(applied_tau))) > 1e-6):
+                hold_r_abort_ok = False
+            if t >= 2.0 and not hold_r_handed_off:
+                if int(bridge.state.rec_phase) == SLR_REC_LQR_SETTLE:
+                    hold_r_settled_ticks += 1
+                    if hold_r_settled_ticks >= 250:
+                        hold_r_handed_off = True
+                else:
+                    hold_r_settled_ticks = 0
         if raw_cmd.fault_flags != 0:
             fault_count += 1
 
@@ -365,6 +536,9 @@ def run_scenario(
         gy_w, gp_w, _ = quat_wxyz_to_euler_zyx(sensor.gimbal_imu_quat)
         g_yaw_w_hist[k] = gy_w
         g_pitch_w_hist[k] = gp_w
+        g_yaw_rel_hist[k] = math.atan2(math.sin(float(sensor.joint_pos[6])), math.cos(float(sensor.joint_pos[6])))
+        g_yaw_ref_hist[k] = g_yaw_ref
+        base_z_hist[k] = float(data.qpos[2])
         tau_hist[k] = applied_tau
         n_valid = k + 1
 
@@ -377,8 +551,11 @@ def run_scenario(
                 step_max = val
         loop_res_hist[k] = step_max
 
-        # Fall detection (skipped during pre-settle phases of SLR_MODE_RECOVERY)
-        check_fall = (not is_recovery) or (rec_settle_time_s is not None and t >= rec_settle_time_s + 0.3)
+        # Fall detection (skipped during pre-settle phases of SLR_MODE_RECOVERY and active step-climb stand)
+        check_fall = (
+            ((not is_recovery) or (rec_settle_time_s is not None and t >= rec_settle_time_s + 0.3))
+            and (scenario != "terrain_step_climb" or t >= 6.5)
+        )
         if check_fall:
             chassis_hit_floor = False
             for c in range(data.ncon):
@@ -538,7 +715,20 @@ def run_scenario(
     max_loop_overall = max(max_loop_per_name.values())
     max_ss_ratio = max(ss_peak_ratio.values())
 
-    if is_recovery:
+    if scenario == "fallen_limp_hold_r":
+        post_mask = t_h >= 6.5
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and hold_r_limp_ok
+            and hold_r_abort_ok
+            and hold_r_handed_off
+            and post_pitch_rms < 0.03
+            and max_loop_overall < 1.0
+        )
+    elif is_recovery:
         if scenario == "recovery_supine":
             max_dx_limit = 0.40
         else:
@@ -564,8 +754,135 @@ def run_scenario(
             and g_yaw_rms < 0.03
             and g_pitch_rms < 0.02
             and pitch_rms < 0.08
-            and roll_rms < 0.05
+            and roll_rms < 0.12
             and max_loop_overall < 0.80
+        )
+    elif scenario == "follow_gimbal":
+        # Verify chassis converges to gimbal heading after each step turn
+        settle_mask = (t_h >= 4.7) if np.any(t_h >= 4.7) else np.ones_like(t_h, dtype=bool)
+        follow_final_rel_yaw = float(np.sqrt(np.mean(g_yaw_rel_hist[:n_valid][settle_mask] ** 2)))
+        gimbal_err_arr = np.arctan2(
+            np.sin(g_yaw_w_hist[:n_valid][settle_mask] - g_yaw_ref_hist[:n_valid][settle_mask]),
+            np.cos(g_yaw_w_hist[:n_valid][settle_mask] - g_yaw_ref_hist[:n_valid][settle_mask]),
+        )
+        gimbal_settle_rms = float(np.sqrt(np.mean(gimbal_err_arr ** 2)))
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and follow_final_rel_yaw < 0.06
+            and gimbal_settle_rms < 0.04
+            and pitch_rms < 0.08
+            and roll_rms < 0.06
+            and max_loop_overall < 0.80
+        )
+    elif scenario == "spin_in_place":
+        spin_mask = (t_h >= 1.2) & (t_h < 4.6)
+        spin_wz_mean = float(np.mean(dyaw_gt_hist[:n_valid][spin_mask])) if np.any(spin_mask) else 0.0
+        spin_gyaw_rms = float(np.sqrt(np.mean(g_yaw_w_hist[:n_valid][spin_mask] ** 2))) if np.any(spin_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and spin_wz_mean > 2.2
+            and spin_gyaw_rms < 0.05
+            and pitch_rms < 0.08
+            and roll_rms < 0.06
+            and max_loop_overall < 0.80
+        )
+    elif scenario == "jump":
+        pre_z = float(np.mean(base_z_hist[:n_valid][(t_h >= 0.4) & (t_h < 0.9)])) if np.any(t_h >= 0.4) else 0.22
+        jump_apex_gain_m = float(np.max(base_z_hist[:n_valid]) - pre_z)
+        post_mask = t_h >= 2.5
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and jump_apex_gain_m > 0.04
+            and post_pitch_rms < 0.04
+            and max_loop_overall < 1.20
+        )
+    elif scenario == "spin_move":
+        spin_mask = (t_h >= 1.2) & (t_h < 4.4)
+        spin_wz_mean = float(np.mean(dyaw_gt_hist[:n_valid][spin_mask])) if np.any(spin_mask) else 0.0
+        spin_gyaw_rms = float(np.sqrt(np.mean(g_yaw_w_hist[:n_valid][spin_mask] ** 2))) if np.any(spin_mask) else 99.0
+        net_dx_m = float(x_h[-1] - x_start)
+        net_dy_m = float(data.qpos[1] - y_start)
+        spin_drift_deg = abs(math.degrees(math.atan2(net_dy_m, max(1e-6, net_dx_m))))
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and spin_wz_mean > 2.0
+            and net_dx_m > 0.80
+            and spin_drift_deg < 5.0
+            and spin_gyaw_rms < 0.06
+            and pitch_rms < 0.12
+            and roll_rms < 0.08
+            and max_loop_overall < 0.90
+        )
+    elif scenario == "bank_turn":
+        left_mask = (t_h >= 1.1) & (t_h < 2.3)
+        right_mask = (t_h >= 3.4) & (t_h < 4.6)
+        roll_left_mean = float(np.mean(roll_h[left_mask])) if np.any(left_mask) else 0.0
+        roll_right_mean = float(np.mean(roll_h[right_mask])) if np.any(right_mask) else 0.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and roll_left_mean < -0.05
+            and roll_right_mean > +0.05
+            and pitch_rms < 0.08
+            and max_loop_overall < 0.85
+        )
+    elif scenario == "terrain_slope":
+        hold_mask = (t_h >= 3.8) & (t_h < 4.7)
+        hold_xs = x_h[hold_mask] if np.any(hold_mask) else np.array([0.0])
+        slope_hold_drift_m = float(np.max(np.abs(hold_xs - hold_xs[0])))
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and slope_hold_drift_m < 0.06
+            and final_z_m > 0.45
+            and pitch_rms < 0.08
+            and roll_rms < 0.05
+            and max_loop_overall < 0.85
+        )
+    elif scenario == "terrain_washboard":
+        wb_dx_m = float(x_h[-1] - x_start)
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and wb_dx_m > 3.50
+            and pitch_rms < 0.08
+            and roll_rms < 0.08
+            and max_loop_overall < 1.20
+        )
+    elif scenario == "terrain_steps":
+        init_z_m = float(base_z_hist[0])
+        final_z_gain_m = float(np.mean(base_z_hist[max(0, n_valid - 500) : n_valid]) - init_z_m)
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and final_z_gain_m > 0.055
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_step_climb":
+        post_mask = t_h >= 6.8
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and final_x_m > 1.25
+            and post_pitch_rms < 0.04
+            and max_loop_overall < 1.20
         )
     elif scenario in ("move_cruise", "move_delay_2ms"):
         passed = (
@@ -587,7 +904,7 @@ def run_scenario(
             and fault_count == 0
             and wz_rms < 0.15
             and pitch_rms < 0.08
-            and roll_rms < 0.05
+            and roll_rms < 0.12
             and l0_rms_mm < 6.0
             and max_ss_ratio < 0.75
             and max_loop_overall < 0.80
@@ -636,7 +953,20 @@ def run_scenario(
         "plot_path": str(plot_path),
         "pass": passed,
     }
-    if is_recovery:
+    if scenario == "fallen_limp_hold_r":
+        post_mask = t_h >= 6.5
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and hold_r_limp_ok
+            and hold_r_abort_ok
+            and hold_r_handed_off
+            and post_pitch_rms < 0.03
+            and max_loop_overall < 1.0
+        )
+    elif is_recovery:
         rep["rec_settle_time_s"] = round(rec_settle_time_s, 3) if rec_settle_time_s is not None else None
         rep["final_rec_phase"] = RECOVERY_PHASE_NAMES.get(int(rec_phase_hist[n_valid - 1]), "UNKNOWN")
         rep["self_collision_steps"] = self_collision_steps
@@ -650,6 +980,38 @@ def run_scenario(
     if scenario == "gimbal_stab":
         rep["gimbal_yaw_world_rms_rad"] = round(g_yaw_rms, 5)
         rep["gimbal_pitch_world_rms_rad"] = round(g_pitch_rms, 5)
+    if scenario == "follow_gimbal":
+        rep["follow_final_rel_yaw_rms_rad"] = round(follow_final_rel_yaw, 5)
+        rep["gimbal_settle_yaw_rms_rad"] = round(gimbal_settle_rms, 5)
+    if scenario == "spin_in_place":
+        rep["spin_wz_mean_radps"] = round(spin_wz_mean, 4)
+        rep["spin_gimbal_yaw_rms_rad"] = round(spin_gyaw_rms, 5)
+    if scenario == "jump":
+        rep["jump_apex_gain_m"] = round(jump_apex_gain_m, 4)
+        rep["airborne_ticks"] = airborne_ticks
+    if scenario == "spin_move":
+        rep["spin_wz_mean_radps"] = round(spin_wz_mean, 4)
+        rep["spin_net_dx_m"] = round(net_dx_m, 4)
+        rep["spin_net_dy_m"] = round(net_dy_m, 4)
+        rep["spin_drift_deg"] = round(spin_drift_deg, 3)
+        rep["spin_gimbal_yaw_rms_rad"] = round(spin_gyaw_rms, 5)
+    if scenario == "bank_turn":
+        rep["roll_left_turn_mean_rad"] = round(roll_left_mean, 5)
+        rep["roll_right_turn_mean_rad"] = round(roll_right_mean, 5)
+    if scenario == "terrain_slope":
+        rep["slope_hold_drift_m"] = round(slope_hold_drift_m, 4)
+        rep["final_base_z_m"] = round(final_z_m, 4)
+    if scenario == "terrain_washboard":
+        rep["washboard_dx_m"] = round(wb_dx_m, 4)
+    if scenario == "terrain_steps":
+        rep["steps_final_z_gain_m"] = round(final_z_gain_m, 4)
+    if scenario == "terrain_step_climb":
+        rep["climb_final_x_m"] = round(final_x_m, 4)
+        rep["climb_post_pitch_rms_rad"] = round(post_pitch_rms, 5)
+    if scenario == "fallen_limp_hold_r":
+        rep["fallen_limp_zero_torque_ok"] = hold_r_limp_ok
+        rep["early_release_limp_ok"] = hold_r_abort_ok
+        rep["full_hold_r_stand_handoff"] = hold_r_handed_off
     return rep
 
 
@@ -667,6 +1029,7 @@ def main() -> int:
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     base_model = mujoco.MjModel.from_xml_path(str(SCENE_XML))
+    terrain_model = mujoco.MjModel.from_xml_path(str(TERRAIN_SCENE_XML))
 
     if args.scenario == "all":
         names = list(ALL_SCENARIOS)
@@ -690,7 +1053,12 @@ def main() -> int:
     all_pass = True
     for name in names:
         d_ms = 2 if name in ("delay_2ms", "move_delay_2ms") else 0
-        m = load_bump_model() if name == "bump_liftoff" else base_model
+        if name == "bump_liftoff":
+            m = load_bump_model()
+        elif name.startswith("terrain_"):
+            m = terrain_model
+        else:
+            m = base_model
         rep = run_scenario(m, name, duration_s=args.duration, control_hz=args.control_hz, delay_ms=d_ms)
         reports[name] = rep
         all_pass = all_pass and rep["pass"]

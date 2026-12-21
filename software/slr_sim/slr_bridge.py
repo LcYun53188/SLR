@@ -25,6 +25,42 @@ SLR_MODE_STAND = 3
 SLR_MODE_MOVE = 4
 SLR_MODE_RECOVERY = 5
 
+SLR_CHASSIS_INDEPENDENT = 0
+SLR_CHASSIS_FOLLOW_GIMBAL = 1
+SLR_CHASSIS_SPIN = 2
+
+CHASSIS_MODE_NAMES = {
+    SLR_CHASSIS_INDEPENDENT: "INDEPENDENT",
+    SLR_CHASSIS_FOLLOW_GIMBAL: "FOLLOW_GIMBAL",
+    SLR_CHASSIS_SPIN: "SPIN",
+}
+
+SLR_JUMP_IDLE = 0
+SLR_JUMP_CROUCH = 1
+SLR_JUMP_THRUST = 2
+SLR_JUMP_AIRBORNE = 3
+SLR_JUMP_LANDING = 4
+
+JUMP_PHASE_NAMES = {
+    SLR_JUMP_IDLE: "IDLE",
+    SLR_JUMP_CROUCH: "CROUCH",
+    SLR_JUMP_THRUST: "THRUST",
+    SLR_JUMP_AIRBORNE: "AIRBORNE",
+    SLR_JUMP_LANDING: "LANDING",
+}
+
+SLR_CLIMB_IDLE = 0
+SLR_CLIMB_MOUNT = 1
+SLR_CLIMB_RETRACT = 2
+SLR_CLIMB_STAND = 3
+
+CLIMB_PHASE_NAMES = {
+    SLR_CLIMB_IDLE: "IDLE",
+    SLR_CLIMB_MOUNT: "MOUNT (Hold B)",
+    SLR_CLIMB_RETRACT: "RETRACT (Tuck->Under)",
+    SLR_CLIMB_STAND: "STAND (Blend LQR)",
+}
+
 SLR_REC_IDLE = 0
 SLR_REC_ALIGN_TUCK = 1
 SLR_REC_SWING_OVER = 2
@@ -92,6 +128,10 @@ class SlrUserCommand(ctypes.Structure):
         ("target_gimbal_yaw_rad", ctypes.c_double),
         ("target_gimbal_pitch_rad", ctypes.c_double),
         ("gimbal_world_frame", ctypes.c_uint8),
+        ("chassis_mode", ctypes.c_int),
+        ("jump_trigger", ctypes.c_uint8),
+        ("chassis_follow_offset_rad", ctypes.c_double),
+        ("climb_trigger", ctypes.c_uint8),
     ]
 
 
@@ -156,6 +196,21 @@ class SlrControllerState(ctypes.Structure):
         ("rec_auto_stable_ticks", ctypes.c_uint16),
         ("last_user_l0_m", ctypes.c_double),
         ("last_user_l0_valid", ctypes.c_uint8),
+        ("jump_phase", ctypes.c_int),
+        ("jump_phase_time_s", ctypes.c_double),
+        ("jump_cooldown_s", ctypes.c_double),
+        ("jump_prev_trigger", ctypes.c_uint8),
+        ("jump_pre_l0_m", ctypes.c_double),
+        ("roll_bank_filt_rad", ctypes.c_double),
+        ("slope_tau_ff_nm", ctypes.c_double),
+        ("climb_phase", ctypes.c_int),
+        ("climb_phase_time_s", ctypes.c_double),
+        ("climb_tuck_done", ctypes.c_uint8),
+        ("climb_hip_ref_rad", ctypes.c_double),
+        ("climb_hip_target_rad", ctypes.c_double),
+        ("climb_delta_ref_rad", ctypes.c_double),
+        ("climb_blend_tau", ctypes.c_double * SLR_ACT_COUNT),
+        ("climb_ready_ticks", ctypes.c_uint16),
     ]
 
 
