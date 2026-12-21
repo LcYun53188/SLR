@@ -25,8 +25,10 @@ call "%VCVARS%" >nul
 if errorlevel 1 exit /b 1
 
 cl.exe /nologo /O2 /W4 /std:c11 /LD /DSLR_BUILD_DLL ^
-    /I"%ROOT%include" ^
-    "%ROOT%src\kinematics.c" "%ROOT%src\lqr.c" "%ROOT%src\estimator.c" "%ROOT%src\controller.c" ^
+    /I"%ROOT%include" /I"%ROOT%src" ^
+    "%ROOT%src\kinematics.c" "%ROOT%src\lqr.c" "%ROOT%src\leso.c" "%ROOT%src\estimator.c" ^
+    "%ROOT%src\gimbal_ctrl.c" "%ROOT%src\jump_ctrl.c" "%ROOT%src\balance_ctrl.c" ^
+    "%ROOT%src\recovery_ctrl.c" "%ROOT%src\climb_ctrl.c" "%ROOT%src\controller.c" ^
     /Fo"%OUT_DIR%\\" ^
     /Fe"%OUT_DIR%\slr_control.dll"
 if errorlevel 1 exit /b 1
