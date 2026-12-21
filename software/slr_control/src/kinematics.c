@@ -1,27 +1,27 @@
 #include "slr_control/kinematics.h"
+#include "internal/slr_robot_params_gen.h"
 
 #include <math.h>
 #include <stddef.h>
 
 /*
- * Exact sagittal (X-Z) geometry relative to hip pivot O, extracted from
- * slr_description/mjcf/slr_robot.xml at home keyframe (qpos = 0).
- * Both left and right legs share identical X-Z projection geometry.
+ * Exact sagittal (X-Z) geometry relative to hip pivot O, imported from
+ * auto-generated slr_robot_params_gen.h (single source of truth).
  */
-static const double SLR_P_LEV0_X = -0.034345;
-static const double SLR_P_LEV0_Z = -0.034948;
+static const double SLR_P_LEV0_X = SLR_GEN_P_LEV0_X;
+static const double SLR_P_LEV0_Z = SLR_GEN_P_LEV0_Z;
 
-static const double SLR_P_LS0_X  = +0.034086;
-static const double SLR_P_LS0_Z  = -0.035201;
+static const double SLR_P_LS0_X  = SLR_GEN_P_LS0_X;
+static const double SLR_P_LS0_Z  = SLR_GEN_P_LS0_Z;
 
-static const double SLR_E1_0_X   = -0.000307;
-static const double SLR_E1_0_Z   = -0.083139;
+static const double SLR_E1_0_X   = SLR_GEN_E1_0_X;
+static const double SLR_E1_0_Z   = SLR_GEN_E1_0_Z;
 
-static const double SLR_R_OK_X   = -0.075700;
-static const double SLR_R_OK_Z   = -0.077029;
+static const double SLR_R_OK_X   = SLR_GEN_R_OK_X;
+static const double SLR_R_OK_Z   = SLR_GEN_R_OK_Z;
 
-static const double SLR_R_KW_X   = +0.073269;
-static const double SLR_R_KW_Z   = -0.103734;
+static const double SLR_R_KW_X   = SLR_GEN_R_KW_X;
+static const double SLR_R_KW_Z   = SLR_GEN_R_KW_Z;
 
 static const double SLR_PI       = 3.14159265358979323846;
 static const double SLR_TWO_PI   = 6.28318530717958647692;
@@ -59,6 +59,7 @@ void slr_leg_fk(
     out->dl0_mps = 0.0;
     out->dphi0_radps = 0.0;
     out->q_knee_rad = 0.0;
+    out->dq_knee_radps = 0.0;
     out->jac[0][0] = 0.0;
     out->jac[0][1] = 0.0;
     out->jac[1][0] = 0.0;
@@ -181,6 +182,7 @@ void slr_leg_fk(
     out->l0_m = l0;
     out->phi0_rad = phi0;
     out->q_knee_rad = q_knee;
+    out->dq_knee_radps = k_q * (dtheta_crank_radps - dtheta_hip_radps);
     out->jac[0][0] = j00;
     out->jac[0][1] = j01;
     out->jac[1][0] = j10;
@@ -207,4 +209,66 @@ void slr_leg_vmc(
     /* tau = J^T * [f0, tp]^T */
     *out_tau_hip_nm   = kin->jac[0][0] * f0_n + kin->jac[1][0] * tp_nm;
     *out_tau_crank_nm = kin->jac[0][1] * f0_n + kin->jac[1][1] * tp_nm;
+}
+
+void slr_leg_vmc_prioritized(
+    const SlrLegKinematics* kin,
+    double f0_n,
+    double tp_nm,
+    double tau_limit_nm,
+    double* out_tau_hip_nm,
+    double* out_tau_crank_nm
+) {
+    double tau_p0, tau_p1, tau_f0, tau_f1;
+    double sum0, sum1, max_p, s, s0, s1;
+
+    if (out_tau_hip_nm == NULL || out_tau_crank_nm == NULL) return;
+    if (kin == NULL || !kin->valid || !isfinite(f0_n) || !isfinite(tp_nm) || tau_limit_nm <= 0.0) {
+        *out_tau_hip_nm = 0.0;
+        *out_tau_crank_nm = 0.0;
+        return;
+    }
+
+    tau_p0 = kin->jac[1][0] * tp_nm;
+    tau_p1 = kin->jac[1][1] * tp_nm;
+    tau_f0 = kin->jac[0][0] * f0_n;
+    tau_f1 = kin->jac[0][1] * f0_n;
+
+    sum0 = tau_p0 + tau_f0;
+    sum1 = tau_p1 + tau_f1;
+    if (fabs(sum0) <= tau_limit_nm && fabs(sum1) <= tau_limit_nm) {
+        *out_tau_hip_nm = sum0;
+        *out_tau_crank_nm = sum1;
+        return;
+    }
+
+    /* Priority 1: preserve balance torque tau_p within actuator limit */
+    max_p = (fabs(tau_p0) > fabs(tau_p1)) ? fabs(tau_p0) : fabs(tau_p1);
+    if (max_p > tau_limit_nm) {
+        double sp = tau_limit_nm / max_p;
+        tau_p0 *= sp;
+        tau_p1 *= sp;
+    }
+
+    /* Priority 2: scale radial force torque tau_f into remaining headroom */
+    s0 = 1.0;
+    if (tau_f0 > 1e-9) {
+        s0 = (tau_limit_nm - tau_p0) / tau_f0;
+    } else if (tau_f0 < -1e-9) {
+        s0 = (-tau_limit_nm - tau_p0) / tau_f0;
+    }
+
+    s1 = 1.0;
+    if (tau_f1 > 1e-9) {
+        s1 = (tau_limit_nm - tau_p1) / tau_f1;
+    } else if (tau_f1 < -1e-9) {
+        s1 = (-tau_limit_nm - tau_p1) / tau_f1;
+    }
+
+    s = (s0 < s1) ? s0 : s1;
+    if (s > 1.0) s = 1.0;
+    if (s < 0.0) s = 0.0;
+
+    *out_tau_hip_nm   = tau_p0 + s * tau_f0;
+    *out_tau_crank_nm = tau_p1 + s * tau_f1;
 }

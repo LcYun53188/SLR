@@ -23,6 +23,7 @@ typedef struct {
     double dl0_mps;
     double dphi0_radps;
     double q_knee_rad;
+    double dq_knee_radps;
     double jac[2][2];
     uint8_t valid;
 } SlrLegKinematics;
@@ -50,6 +51,21 @@ SLR_API void slr_leg_vmc(
     const SlrLegKinematics* kin,
     double f0_n,
     double tp_nm,
+    double* out_tau_hip_nm,
+    double* out_tau_crank_nm
+);
+
+/**
+ * Balance-prioritized 2x2 VMC torque saturation projection:
+ * Decomposes tau = tau_tp (balance, highest priority) + tau_f0 (leg length/roll).
+ * Preserves tau_tp when actuator torque limit is reached, scaling tau_f0 cleanly
+ * into the remaining headroom [0, 1] without heap allocation or iterations.
+ */
+SLR_API void slr_leg_vmc_prioritized(
+    const SlrLegKinematics* kin,
+    double f0_n,
+    double tp_nm,
+    double tau_limit_nm,
     double* out_tau_hip_nm,
     double* out_tau_crank_nm
 );

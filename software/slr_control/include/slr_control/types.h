@@ -88,6 +88,8 @@ typedef struct {
     double gimbal_imu_quat[4];        /* Gimbal pitch_link orientation [w, x, y, z] */
     double gimbal_imu_gyro[3];        /* Gimbal angular velocity in pitch_link frame [rad/s] */
     uint8_t gimbal_imu_valid;         /* 1 if gimbal IMU is fresh and valid, 0 otherwise */
+    double joint_torque[SLR_ACT_COUNT]; /* Measured actuator torques [N*m] (MIT feedback) */
+    uint8_t joint_torque_valid;       /* 1 if joint_torque is valid, 0 to fall back to VMC cmd */
 } SlrSensorFrame;
 
 /** User / upper-level velocity and posture targets (SI units). */
