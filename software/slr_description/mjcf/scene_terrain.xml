@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="slr_terrain_arena">
+  <include file="slr_robot.xml"/>
+  <statistic center="1.5 0 0.30" extent="2.5"/>
+  <visual>
+    <headlight diffuse="0.65 0.65 0.65" ambient="0.32 0.32 0.32" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="135" elevation="-22"/>
+  </visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1=".22 .30 .38" rgb2=".12 .16 .22" width="512" height="512" mark="edge" markrgb=".8 .8 .8"/>
+    <material name="grid" texture="grid" texrepeat="16 16" texuniform="true" reflectance="0.18"/>
+    <material name="mat_slope" rgba="0.30 0.52 0.72 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_platform" rgba="0.24 0.44 0.62 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_washboard" rgba="0.82 0.54 0.16 1" specular="0.2" shininess="0.2"/>
+    <material name="mat_steps" rgba="0.36 0.64 0.46 1" specular="0.2" shininess="0.2"/>
+  </asset>
+  <worldbody>
+    <light pos="2.0 0 4.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="grid" friction="1.0 0.005 0.0001"/>
+
+    <!-- =================================================================== -->
+    <!-- Lane 1 (y = 0.0 m): 12-deg Up-Slope -> 0.333 m Platform -> Down-Slope -->
+    <!-- =================================================================== -->
+    <geom name="slope_up" type="box" pos="1.7908 0.0 0.1272" euler="0 -0.20944 0"
+          size="0.80 0.80 0.04" material="mat_slope" friction="1.0 0.005 0.0001"/>
+    <geom name="slope_platform" type="box" pos="3.165 0.0 0.1663"
+          size="0.60 0.80 0.1663" material="mat_platform" friction="1.0 0.005 0.0001"/>
+    <geom name="slope_down" type="box" pos="4.5392 0.0 0.1272" euler="0 0.20944 0"
+          size="0.80 0.80 0.04" material="mat_slope" friction="1.0 0.005 0.0001"/>
+
+    <!-- =================================================================== -->
+    <!-- Lane 2 (y = +2.2 m): 8-Bump Washboard (4 Symmetric + 4 Staggered)   -->
+    <!-- =================================================================== -->
+    <geom name="wb_sym_1" type="box" pos="1.00 2.20 0.009" size="0.06 0.70 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_sym_2" type="box" pos="1.36 2.20 0.009" size="0.06 0.70 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_sym_3" type="box" pos="1.72 2.20 0.009" size="0.06 0.70 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_sym_4" type="box" pos="2.08 2.20 0.009" size="0.06 0.70 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+
+    <geom name="wb_asym_1" type="box" pos="2.50 2.55 0.009" size="0.06 0.35 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_asym_2" type="box" pos="2.86 1.85 0.009" size="0.06 0.35 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_asym_3" type="box" pos="3.22 2.55 0.009" size="0.06 0.35 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+    <geom name="wb_asym_4" type="box" pos="3.58 1.85 0.009" size="0.06 0.35 0.009"
+          material="mat_washboard" friction="1.0 0.005 0.0001"/>
+
+    <!-- =================================================================== -->
+    <!-- Lane 3 (y = -2.2 m): Multi-Step Stairs (35 mm / 70 mm / 110 mm)     -->
+    <!-- =================================================================== -->
+    <geom name="step_35mm" type="box" pos="1.60 -2.20 0.0175" size="0.40 0.70 0.0175"
+          material="mat_steps" friction="1.0 0.005 0.0001"/>
+    <geom name="step_70mm" type="box" pos="2.45 -2.20 0.035" size="0.45 0.70 0.035"
+          material="mat_steps" friction="1.0 0.005 0.0001"/>
+    <geom name="step_110mm" type="box" pos="3.45 -2.20 0.055" size="0.55 0.70 0.055"
+          material="mat_steps" friction="1.0 0.005 0.0001"/>
+    <geom name="step_exit_ramp" type="box" pos="4.40 -2.20 0.035" euler="0 0.14 0"
+          size="0.42 0.70 0.02" material="mat_slope" friction="1.0 0.005 0.0001"/>
+  </worldbody>
+</mujoco>
