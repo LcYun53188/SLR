@@ -18,7 +18,10 @@ description: SLR 轮腿机器人项目工作区硬约束（Sim2Real 同构开发
 ## 2. 禁止擅自放宽物理极限与手改生成产物
 
 - **禁止为了“让仿真站住”而放宽物理参数**：严禁私自调大 `ctrlrange` 电机力矩上限（Hip/Crank `±7 N·m`、Wheel `±3 N·m`、Yaw `±0.8 N·m`、Pitch `±0.3 N·m`），严禁给地面或关节增加不合理的粘滞阻尼（`damping`）、转动惯量（`armature`）、摩擦系数（`friction`），严禁修改 `gravity` 或擅自软化/硬化闭链 `connect` 约束的 `solref`/`solimp`。
-- **单一数据源原则**：严禁直接手工修改 `software/slr_description/mjcf/slr_robot.xml` 或 `software/slr_description/urdf/slr_robot.urdf`。任何经核实的机械/惯量/硬件参数变更，必须修改 `software/slr_description/config/export_data.json` 或 `software/slr_description/scripts/build_urdf_and_mjcf.py` 后重新生成，并记录变更原因。
+- **单一数据源原则**：
+  - 严禁直接手工修改 `software/slr_description/mjcf/slr_robot.xml`、`software/slr_description/urdf/slr_robot.urdf` 以及自动生成的控制参数头 `software/slr_control/src/internal/slr_robot_params_gen.h` 与 `software/slr_control/src/internal/slr_lqr_gains_gen.h`。
+  - 任何经核实的机械/惯量/几何/硬件参数变更，必须按统一链路执行：`export_data.json`（或 `build_urdf_and_mjcf.py`）→ `software/slr_description/scripts/build_urdf_and_mjcf.py` → `software/slr_sim/generate_control_params.py` 重新生成，并用 `generate_control_params.py --check` 确认 C 头文件与模型严格同步。
+  - 控制策略调参（速度上限、恢复/跳跃目标等）保存在人工维护的 `software/slr_control/src/internal/slr_params.h`，与自动生成的物理参数严格解耦。
 
 ## 3. 默认使用新版 MuJoCo Studio 与强制定量验收
 
@@ -27,7 +30,7 @@ description: SLR 轮腿机器人项目工作区硬约束（Sim2Real 同构开发
   - 模型静态体检与碰撞体核查：使用 `software/slr_description/launch_mujoco_studio.bat`（`mujoco_studio.exe`）。
   - 闭环控制实时预览与交互调试：使用基于 `mujoco.studio.launch_passive` 的脚本（如 `software/slr_sim/run_viewer.py` / `software/slr_sim/launch_stand_demo.bat`）。
 - **强制定量验收（Headless Verification）**：
-  - 每次修改控制代码（`software/slr_control/`）或仿真环境/扰动逻辑（`software/slr_sim/`）后，**必须**在终端运行无头验收脚本（如 `software/slr_sim/verify_headless.py`），输出定量指标 JSON 并生成波形图（PNG）供审阅。
+  - 每次修改控制代码（`software/slr_control/`）或仿真环境/扰动逻辑（`software/slr_sim/`）后，**必须**在终端运行无头验收脚本（如 `software/slr_sim/verify_headless.py`，覆盖基础平衡、抗扰、延时、全姿态恢复含 `recovery_side`、原地/行进间跳远 `jump_forward` 及地形场景），输出定量指标 JSON 并生成波形图（PNG）供审阅。
 - **必报定量指标**：
   1. 是否跌倒 / 失稳及存活时长
   2. 稳态机身俯仰/横滚倾角误差（RMS 与峰值）
@@ -48,5 +51,7 @@ description: SLR 轮腿机器人项目工作区硬约束（Sim2Real 同构开发
 
 ## 5. Sim2Real 代码隔离与确定性约束
 
-- **零仿真依赖**：`software/slr_control/` 必须保持纯 C/C++（仅依赖标准库/静态数学库），严禁 `#include <mujoco/...>`、严禁 Python 依赖、严禁在控制循环内进行动态内存分配（`malloc`/`new`）或阻塞 I/O。
+- **零仿真依赖与模块化隔离**：`software/slr_control/` 必须保持纯 C11（仅依赖标准库/静态数学库，MSVC `/W4` 零警告），严禁 `#include <mujoco/...>`、严禁 Python 依赖、严禁在控制循环内进行动态内存分配（`malloc`/`new`）或阻塞 I/O。控制核心按职责拆分为顶层入口 `controller.c` 与独立子控制器（`balance_ctrl.c`、`jump_ctrl.c`、`recovery_ctrl.c`、`climb_ctrl.c`、`gimbal_ctrl.c`），各子模块维护独立静态子状态结构体，避免将新逻辑堆回单体文件。
+- **跨语言 ABI 安全约束**：`software/slr_sim/slr_bridge.py` 必须通过 `slr_controller_state_size()` 分配不透明 C 状态缓冲，并通过 `slr_controller_get_telemetry()` 读取稳定遥测结构体 `SlrControllerTelemetry`。严禁在 Python ctypes 中逐字段手工镜像内部 `SlrControllerState`，防止内部状态增删导致内存越界或偏移错位。
 - **禁止“上帝视角”真值反馈**：控制器只能读取与实车等价的观测数据（机身 IMU 四元数/角速度/加速度 + 8 个驱动关节编码器位置/速度）。MuJoCo 的 `qpos`/`qvel` 世界坐标真值仅可用于 `software/slr_sim/` 中的离线评分与画图，严禁流入 `software/slr_control/`。
+- **外部参考仓库隔离**：`references/` 目录已纳入 `.gitignore`，仅供本地对照学习，严禁直接照搬外部代码或将其纳入主仓库版本控制。
