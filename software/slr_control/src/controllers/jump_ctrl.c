@@ -207,15 +207,27 @@ void slr_jump_compute_airborne(
     double* out_tau_wr
 ) {
     const SlrJumpState* j = &state->jump;
-    double kp_air = (j->phase == SLR_JUMP_AIRBORNE) ? 420.0 : kp_l0;
-    double kd_air = (j->phase == SLR_JUMP_AIRBORNE) ? 26.0 : kd_l0;
+    int is_jump_air = (j->phase == SLR_JUMP_AIRBORNE) ? 1 : 0;
+    int is_bump_air = (!is_jump_air && state->climb.phase == SLR_CLIMB_IDLE) ? 1 : 0;
+    double kp_air = is_jump_air ? 420.0 : kp_l0;
+    double kd_air = is_jump_air ? 26.0 : kd_l0;
 
-    *out_f0_l = slr_clamp(kp_air * (l0_ref - kin_l->l0_m) + kd_air * (dl0_air_ref - kin_l->dl0_mps), -60.0, 60.0);
-    *out_f0_r = slr_clamp(kp_air * (l0_ref - kin_r->l0_m) + kd_air * (dl0_air_ref - kin_r->dl0_mps), -60.0, 60.0);
+    /* On unintentional bump liftoff (not an active jump or curb climb), keep a gentle downward
+     * ground-seeking bias (~9 N/leg, rolled off near 0.200 m) so wheels re-establish Fn > 8 N on touch */
+    double f_seek_l = 0.0;
+    double f_seek_r = 0.0;
+    if (is_bump_air) {
+        double f_bias = 0.45 * SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2;
+        f_seek_l = f_bias * slr_clamp((0.200 - kin_l->l0_m) / 0.015, 0.0, 1.0);
+        f_seek_r = f_bias * slr_clamp((0.200 - kin_r->l0_m) / 0.015, 0.0, 1.0);
+    }
+
+    *out_f0_l = slr_clamp(kp_air * (l0_ref - kin_l->l0_m) + kd_air * (dl0_air_ref - kin_l->dl0_mps) + f_seek_l, -60.0, 60.0);
+    *out_f0_r = slr_clamp(kp_air * (l0_ref - kin_r->l0_m) + kd_air * (dl0_air_ref - kin_r->dl0_mps) + f_seek_r, -60.0, 60.0);
 
     double theta_air_ref = 0.0;
-    double v_to = (j->phase == SLR_JUMP_AIRBORNE) ? j->takeoff_vx_mps : 0.0;
-    if (j->phase == SLR_JUMP_AIRBORNE) {
+    double v_to = is_jump_air ? j->takeoff_vx_mps : (is_bump_air ? state->est.vx_est_mps : 0.0);
+    if (is_jump_air) {
         if (j->phase_time_s < SLR_JUMP_PREP_START_S) {
             theta_air_ref = -slr_clamp(0.08 * v_to, -0.12, 0.12);
         } else {
@@ -224,22 +236,23 @@ void slr_jump_compute_airborne(
             theta_air_ref = -slr_clamp(0.14 * v_to + v_sgn * drop_extra, -0.26, 0.26);
         }
     }
-    /* Detect airborne pitch trip (late-jump curb/ground clip) and boost stabilizing reaction torques.
-     * Relax world-leg-angle stiffness (-12*(phi0+pitch)) during a trip so hip reaction torque
-     * does not fight the reaction wheels and pump energy into a forward tumble. */
+    /* Detect airborne pitch trip (late-jump curb clip or washboard bump hop, never during curb climb)
+     * and boost stabilizing reaction torques while relaxing world-leg-angle stiffness. */
     double trip_s = 0.0;
-    if (j->phase == SLR_JUMP_AIRBORNE) {
+    if (is_jump_air || is_bump_air) {
         double trip_p = slr_clamp((fabs(pitch) - 0.12) / 0.18, 0.0, 1.0);
         double trip_dp = slr_clamp((fabs(dpitch) - 1.5) / 2.0, 0.0, 1.0);
         trip_s = (trip_p > trip_dp) ? trip_p : trip_dp;
     }
+
     double kp_th_air = 12.0 * (1.0 - 0.75 * trip_s);
     double tp_air = -kp_th_air * (theta_avg - theta_air_ref) - 0.8 * dtheta_avg
                     + (1.8 + 2.5 * trip_s) * pitch + (0.25 + 0.45 * trip_s) * dpitch;
     *out_tp_l = tp_air + t_split;
     *out_tp_r = tp_air - t_split;
 
-    if (j->phase == SLR_JUMP_AIRBORNE) {
+    if (is_jump_air || is_bump_air) {
+        /* Match wheel surface speed to body speed + reaction-wheel pitch stabilization */
         double w_pre = v_to / SLR_WHEEL_RADIUS_M;
         double w_abs_l = sensor->joint_vel[SLR_ACT_LEFT_WHEEL] + dpitch +
                          sensor->joint_vel[SLR_ACT_LEFT_HIP] + kin_l->dq_knee_radps;

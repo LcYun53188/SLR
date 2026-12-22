@@ -11,8 +11,8 @@ static const double SLR_EST_GRAVITY_MPS2   = 9.81;
 /* Hysteresis thresholds for single-leg normal force Fn [N] (nominal static ~20.3 N) */
 static const double SLR_EST_FN_OFF_N       = 4.0;
 static const double SLR_EST_FN_ON_N        = 8.0;
-static const uint16_t SLR_EST_OFF_TICKS    = 10u; /* 10 ms at 1 kHz */
-static const uint16_t SLR_EST_ON_TICKS     = 5u;  /*  5 ms at 1 kHz */
+static const uint16_t SLR_EST_OFF_TICKS    = 16u; /* 16 ms at 1 kHz: reject washboard micro-hops */
+static const uint16_t SLR_EST_ON_TICKS     = 3u;  /*  3 ms at 1 kHz: fast touchdown re-engagement */
 
 /* Damped least-squares regularization for 2x2 J*J^T inversion */
 static const double SLR_EST_DLS_LAMBDA     = 1.0e-5;
@@ -66,6 +66,7 @@ void slr_estimator_reset(SlrEstimatorState* est) {
 
 static void update_contact_state(
     double fn_filt_n,
+    double az_world_mps2,
     uint8_t* grounded,
     uint16_t* off_cnt,
     uint16_t* on_cnt
@@ -85,7 +86,11 @@ static void update_contact_state(
         }
     } else {
         *off_cnt = 0u;
-        if (fn_filt_n > SLR_EST_FN_ON_N) {
+        /* Fast IMU-aided touchdown re-grounding on upward ground impact */
+        if (az_world_mps2 > 4.0 && fn_filt_n > 2.0) {
+            *grounded = 1u;
+            *on_cnt = 0u;
+        } else if (fn_filt_n > SLR_EST_FN_ON_N) {
             if (*on_cnt < 60000u) {
                 (*on_cnt)++;
             }
@@ -280,8 +285,8 @@ void slr_estimator_update(
         est->fn_right_n += alpha_fn * (fn_r_raw - est->fn_right_n);
     }
 
-    update_contact_state(est->fn_left_n, &est->grounded_left, &est->off_cnt_left, &est->on_cnt_left);
-    update_contact_state(est->fn_right_n, &est->grounded_right, &est->off_cnt_right, &est->on_cnt_right);
+    update_contact_state(est->fn_left_n, est->az_world_mps2, &est->grounded_left, &est->off_cnt_left, &est->on_cnt_left);
+    update_contact_state(est->fn_right_n, est->az_world_mps2, &est->grounded_right, &est->off_cnt_right, &est->on_cnt_right);
     est->airborne = (!est->grounded_left && !est->grounded_right) ? 1u : 0u;
 
     /*
