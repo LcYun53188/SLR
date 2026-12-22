@@ -7,6 +7,37 @@
 #include <math.h>
 #include <stddef.h>
 
+/* Nearest safe longitudinal gimbal yaw (0 or pi) to keep pitch_link inside [-85.6, +85.6] mm leg corridor */
+static double nearest_safe_gimbal_yaw(double q_yaw_rad) {
+    double w = slr_wrap_pi(q_yaw_rad);
+    return (fabs(w) <= 0.5 * SLR_PI) ? 0.0 : SLR_PI;
+}
+
+/* True when gimbal yaw is close enough to 0 or pi that barrel/turret cannot block leg sweep */
+static int is_gimbal_in_safe_corridor(double q_yaw_rad, double sin_thresh) {
+    return (fabs(sin(q_yaw_rad)) < sin_thresh) ? 1 : 0;
+}
+
+/* Soft torque-limited gimbal hold during recovery to prevent step-torque shocks on turret/barrel */
+static void recovery_gimbal_hold_soft(
+    const SlrSensorFrame* sensor,
+    double yaw_target_rad,
+    double pitch_target_rad,
+    double* out_tau_yaw,
+    double* out_tau_pitch
+) {
+    double yaw_err = slr_wrap_pi(yaw_target_rad - sensor->joint_pos[SLR_ACT_GIMBAL_YAW]);
+    double pit_err = pitch_target_rad - sensor->joint_pos[SLR_ACT_GIMBAL_PITCH];
+    *out_tau_yaw = slr_clamp(
+        1.1 * yaw_err - 0.11 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW],
+        -0.45, 0.45
+    );
+    *out_tau_pitch = slr_clamp(
+        0.65 * pit_err - 0.055 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH],
+        -0.15, 0.15
+    );
+}
+
 void slr_recovery_reset(SlrRecoveryState* rec) {
     int i;
     if (rec == NULL) return;
@@ -171,18 +202,13 @@ void slr_recovery_step(
     rec->phase_time_s += state->dt_s;
 
     if (rec->phase == SLR_REC_FLIP_UPRIGHT) {
-        if (r33 < 0.75) {
-            double yaw_err_g = slr_wrap_pi(0.0 - sensor->joint_pos[SLR_ACT_GIMBAL_YAW]);
-            out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW] =
-                1.2 * yaw_err_g - 0.08 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
-            out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH] = -0.04 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
-        } else {
-            slr_gimbal_hold(
-                sensor, 0.0, 0.0,
-                &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
-                &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
-            );
-        }
+        double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+        double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
+        recovery_gimbal_hold_soft(
+            sensor, safe_yaw, 0.0,
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+        );
 
         double droll = sensor->imu_gyro[0];
         double dpitch = sensor->imu_gyro[1];
@@ -289,6 +315,15 @@ void slr_recovery_step(
             rec->flip_stuck_ticks = 0u;
             rec->flip_side = 0;
         } else if ((rec->phase_time_s >= 1.2 || rec->flip_stuck_ticks >= 900u) && r33 < 0.35) {
+            int face_or_tail_down = (fabs(r31) > 0.75 && fabs(r32) < 0.50) ? 1 : 0;
+            if (face_or_tail_down && is_gimbal_in_safe_corridor(q_gyaw, 0.30)) {
+                /* Upright-on-tail/nose posture cannot roll out in FLIP_UPRIGHT; re-enter overhead pushup */
+                rec->phase = SLR_REC_IDLE;
+                rec->phase_time_s = 0.0;
+                rec->flip_stuck_ticks = 0u;
+                rec->upright_ticks = 0u;
+                return;
+            }
             rec->flip_side = -rec->flip_side;
             double th_next = (rec->flip_side > 0) ? th_l : th_r;
             rec->hip_ref_rad = th_next;
@@ -306,8 +341,13 @@ void slr_recovery_step(
         }
 
         if (overhead_pushup) {
-            out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW] = -0.08 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
-            out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH] = -0.04 * sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
+            double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+            double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
+            recovery_gimbal_hold_soft(
+                sensor, safe_yaw, 0.0,
+                &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+                &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+            );
 
             if (r33 >= 0.75) {
                 rec->flip_side = 0;
@@ -315,13 +355,50 @@ void slr_recovery_step(
                 rec->hip_target_rad = th_avg;
                 rec->phase_time_s = 0.0;
                 rec->upright_ticks = 0u;
-            } else if (rec->phase_time_s >= 2.6) {
+                rec->ready_ticks = 0u;
+            } else if (rec->phase_time_s >= 3.2) {
                 rec->phase = SLR_REC_FLIP_UPRIGHT;
                 rec->phase_time_s = 0.0;
+                rec->ready_ticks = 0u;
                 rec->flip_side = (r32 >= 0.0) ? -1 : 1;
                 double th_push = (rec->flip_side > 0) ? th_l : th_r;
                 rec->hip_ref_rad = th_push;
                 rec->hip_target_rad = th_push + slr_wrap_pi(SLR_PI - th_push);
+                return;
+            }
+
+            /*
+             * Gimbal clearance gate: if barrel is protruding into leg sweep plane, unload hips
+             * (light damping) and tuck cranks so the 0.8 N*m yaw motor can pull the barrel cleanly
+             * into the safe longitudinal corridor (0 or pi) before sweeping legs overhead.
+             */
+            int gimbal_clear = is_gimbal_in_safe_corridor(q_gyaw, 0.28);
+            if (!gimbal_clear && rec->ready_ticks < 1000u) {
+                rec->ready_ticks++;
+                rec->hip_ref_rad = th_avg;
+                double phi_norm = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
+                if (rec->flip_side > 0) {
+                    if (phi_norm < -SLR_PI * 0.5) phi_norm += SLR_TWO_PI;
+                    rec->hip_target_rad = th_avg + (4.45 - phi_norm);
+                } else {
+                    if (phi_norm > SLR_PI * 0.5) phi_norm -= SLR_TWO_PI;
+                    rec->hip_target_rad = th_avg + (-5.25 - phi_norm);
+                }
+                double max_ddelta = 2.2 * state->dt_s;
+                rec->delta_ref_rad += slr_clamp(SLR_REC_DELTA_TUCK_RAD - rec->delta_ref_rad, -max_ddelta, max_ddelta);
+
+                out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = slr_clamp(-0.8 * dth_l, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
+                out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = slr_clamp(-0.8 * dth_r, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
+                out_cmd->torque_nm[SLR_ACT_LEFT_CRANK] = slr_clamp(
+                    16.0 * (th_l + rec->delta_ref_rad - cr_l) - 1.2 * dcr_l,
+                    -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
+                );
+                out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK] = slr_clamp(
+                    16.0 * (th_r + rec->delta_ref_rad - cr_r) - 1.2 * dcr_r,
+                    -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
+                );
+                out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+                out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.08 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
                 return;
             }
 
@@ -356,8 +433,10 @@ void slr_recovery_step(
             return;
         }
 
-        slr_gimbal_hold(
-            sensor, 0.0, 0.0,
+        double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+        double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
+        recovery_gimbal_hold_soft(
+            sensor, safe_yaw, 0.0,
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
         );
@@ -365,7 +444,8 @@ void slr_recovery_step(
         double max_ddelta = SLR_REC_TUCK_RATE_RADPS * state->dt_s;
         rec->delta_ref_rad += slr_clamp(SLR_REC_DELTA_TUCK_RAD - rec->delta_ref_rad, -max_ddelta, max_ddelta);
 
-        if (fabs(pitch) >= 0.70) {
+        int gimbal_clear_tuck = is_gimbal_in_safe_corridor(q_gyaw, 0.28);
+        if (gimbal_clear_tuck && fabs(pitch) >= 0.70) {
             double phi0_world_now = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch);
             double d_down = slr_wrap_pi(0.0 - phi0_world_now);
             double step_h = 1.5 * state->dt_s;
@@ -378,15 +458,22 @@ void slr_recovery_step(
         const double kd_cr = 1.1;
         const double k_sync = 6.0;
 
-        double sync_term = k_sync * (th_r - th_l);
-        out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = slr_clamp(
-            kp_hip * (rec->hip_ref_rad - th_l) - kd_hip * dth_l + sync_term,
-            -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
-        );
-        out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = slr_clamp(
-            kp_hip * (rec->hip_ref_rad - th_r) - kd_hip * dth_r - sync_term,
-            -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
-        );
+        if (!gimbal_clear_tuck && rec->phase_time_s < 1.0) {
+            /* Unload hips while gimbal pulls barrel out of leg sweep plane */
+            rec->hip_ref_rad = th_avg;
+            out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = slr_clamp(-0.8 * dth_l, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
+            out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = slr_clamp(-0.8 * dth_r, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
+        } else {
+            double sync_term = k_sync * (th_r - th_l);
+            out_cmd->torque_nm[SLR_ACT_LEFT_HIP] = slr_clamp(
+                kp_hip * (rec->hip_ref_rad - th_l) - kd_hip * dth_l + sync_term,
+                -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
+            );
+            out_cmd->torque_nm[SLR_ACT_RIGHT_HIP] = slr_clamp(
+                kp_hip * (rec->hip_ref_rad - th_r) - kd_hip * dth_r - sync_term,
+                -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM
+            );
+        }
 
         out_cmd->torque_nm[SLR_ACT_LEFT_CRANK] = slr_clamp(
             kp_cr * (th_l + rec->delta_ref_rad - cr_l) - kd_cr * dcr_l,
@@ -402,11 +489,10 @@ void slr_recovery_step(
 
         double delta_l = cr_l - th_l;
         double delta_r = cr_r - th_r;
-        double gyaw_err = fabs(slr_wrap_pi(sensor->joint_pos[SLR_ACT_GIMBAL_YAW]));
         int tucked = (fabs(delta_l - SLR_REC_DELTA_TUCK_RAD) < 0.10 &&
                       fabs(delta_r - SLR_REC_DELTA_TUCK_RAD) < 0.10 &&
                       fabs(rec->delta_ref_rad - SLR_REC_DELTA_TUCK_RAD) < 0.02) ? 1 : 0;
-        int gimbal_ok = (gyaw_err < 0.25) ? 1 : 0;
+        int gimbal_ok = is_gimbal_in_safe_corridor(q_gyaw, 0.25);
         int belly_settled = (r33 >= 0.80 && fabs(pitch) < 0.65 &&
                              fabs(sensor->imu_gyro[0]) < 0.8 && fabs(sensor->imu_gyro[1]) < 1.2) ? 1 : 0;
         if (belly_settled) {
@@ -417,7 +503,7 @@ void slr_recovery_step(
         int pitch_settled = (rec->upright_ticks >= 200u) ? 1 : 0;
 
         if ((tucked && gimbal_ok && pitch_settled && rec->phase_time_s >= 0.35) ||
-            (pitch_settled && rec->phase_time_s >= 0.90) ||
+            (gimbal_ok && pitch_settled && rec->phase_time_s >= 0.90) ||
             rec->phase_time_s >= 1.60) {
             double phi0_body = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
             double phi0_world = slr_wrap_pi(phi0_body + pitch);
@@ -450,8 +536,10 @@ void slr_recovery_step(
             return;
         }
 
-        slr_gimbal_hold(
-            sensor, 0.0, 0.0,
+        double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+        double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
+        recovery_gimbal_hold_soft(
+            sensor, safe_yaw, 0.0,
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
             &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
         );
@@ -524,8 +612,8 @@ void slr_recovery_step(
             slr_estimator_reset(&state->est);
             rec->phase = SLR_REC_BRACE_LIFT;
             rec->phase_time_s = 0.0;
-        } else if (rec->phase_time_s >= 2.4) {
-            if (attitude_ready && fabs(phi0_world_now) < 0.45) {
+        } else if (rec->phase_time_s >= 3.6) {
+            if (attitude_ready && fabs(phi0_world_now) < 0.75) {
                 int j;
                 for (j = 0; j < SLR_ACT_COUNT; ++j) {
                     rec->blend_tau[j] = out_cmd->torque_nm[j];
@@ -544,6 +632,8 @@ void slr_recovery_step(
             }
         }
     } else if (rec->phase == SLR_REC_BRACE_LIFT) {
+        double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+        double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
         SlrUserCommand lift_cmd = *user_cmd;
         lift_cmd.target_mode = SLR_MODE_STAND;
         lift_cmd.target_vx_mps = 0.0;
@@ -551,7 +641,7 @@ void slr_recovery_step(
         lift_cmd.target_roll_rad = 0.0;
         lift_cmd.target_leg_length_m = SLR_REC_STAND_L0_M;
         lift_cmd.gimbal_world_frame = 0u;
-        lift_cmd.target_gimbal_yaw_rad = 0.0;
+        lift_cmd.target_gimbal_yaw_rad = safe_yaw;
         lift_cmd.target_gimbal_pitch_rad = 0.0;
         if (!slr_balance_step(state, sensor, &lift_cmd, out_cmd, 0, 1, 1) || r33 < 0.50) {
             int j;
@@ -563,6 +653,12 @@ void slr_recovery_step(
             state->stand_ref_latched = 0u;
             return;
         }
+        /* Keep turret softly locked to safe longitudinal axis during dynamic lift */
+        recovery_gimbal_hold_soft(
+            sensor, safe_yaw, 0.0,
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+        );
 
         if (rec->phase_time_s < SLR_REC_BLEND_TIME_S) {
             double alpha = slr_clamp(rec->phase_time_s / SLR_REC_BLEND_TIME_S, 0.0, 1.0);
@@ -585,11 +681,19 @@ void slr_recovery_step(
             rec->phase_time_s = 0.0;
         }
     } else {
+        double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];
+        double safe_yaw = nearest_safe_gimbal_yaw(q_gyaw);
+        double settle_yaw_tgt = safe_yaw;
+        if (fabs(pitch) < 0.12 && fabs(sensor->imu_gyro[1]) < 0.6) {
+            /* Once upright and settled, gently step yaw toward 0 without violent 180-deg whip */
+            double rem_y = slr_wrap_pi(0.0 - q_gyaw);
+            settle_yaw_tgt = slr_wrap_pi(q_gyaw + slr_clamp(rem_y, -0.35, 0.35));
+        }
         SlrUserCommand settle_cmd = *user_cmd;
         settle_cmd.target_leg_length_m = SLR_REC_STAND_L0_M;
         rec->flip_side = 0;
         settle_cmd.gimbal_world_frame = 0u;
-        settle_cmd.target_gimbal_yaw_rad = 0.0;
+        settle_cmd.target_gimbal_yaw_rad = settle_yaw_tgt;
         settle_cmd.target_gimbal_pitch_rad = 0.0;
         if (!slr_balance_step(state, sensor, &settle_cmd, out_cmd, 0, 0, 1) || r33 < 0.50) {
             int j;
@@ -601,5 +705,10 @@ void slr_recovery_step(
             state->stand_ref_latched = 0u;
             return;
         }
+        recovery_gimbal_hold_soft(
+            sensor, settle_yaw_tgt, 0.0,
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_YAW],
+            &out_cmd->torque_nm[SLR_ACT_GIMBAL_PITCH]
+        );
     }
 }

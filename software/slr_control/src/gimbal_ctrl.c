@@ -40,6 +40,17 @@ void slr_gimbal_control(
         return;
     }
 
+    /* Protect barrel when chassis is near tipping: fall back to body-frame neutral stow */
+    double b_yaw = 0.0, b_pitch = 0.0, b_roll = 0.0;
+    slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &b_yaw, &b_pitch, &b_roll);
+    if (fabs(b_pitch) > 0.45 || fabs(b_roll) > 0.45) {
+        double q_p = sensor->joint_pos[SLR_ACT_GIMBAL_PITCH];
+        double dq_p = sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
+        *out_tau_yaw = -0.10 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
+        *out_tau_pitch = slr_clamp(0.8 * (-0.10 - q_p) - 0.06 * dq_p, -0.18, 0.18);
+        return;
+    }
+
     double g_yaw = 0.0, g_pitch = 0.0, g_roll = 0.0;
     slr_quat_wxyz_to_euler_zyx(sensor->gimbal_imu_quat, &g_yaw, &g_pitch, &g_roll);
 
@@ -59,7 +70,7 @@ void slr_gimbal_control(
     double yaw_err = slr_wrap_pi(user_cmd->target_gimbal_yaw_rad - g_yaw);
     *out_tau_yaw = 3.2 * yaw_err - 0.16 * d_g_yaw + 0.010 * sensor->joint_vel[SLR_ACT_GIMBAL_YAW];
 
-    /* World-frame Pitch stabilization + exact CoM gravity compensation + soft joint-limit guard */
+    /* World-frame Pitch stabilization + exact CoM gravity compensation + predictive soft-limit wall */
     double pitch_target = slr_clamp(user_cmd->target_gimbal_pitch_rad, -0.50, 0.20);
     double pitch_err = pitch_target - g_pitch;
     double tau_ff_pitch = -SLR_GIMBAL_PITCH_MASS_KG * SLR_GRAVITY_MPS2 *
@@ -68,10 +79,24 @@ void slr_gimbal_control(
 
     double q_p = sensor->joint_pos[SLR_ACT_GIMBAL_PITCH];
     double dq_p = sensor->joint_vel[SLR_ACT_GIMBAL_PITCH];
-    if (q_p < SLR_GIMBAL_PITCH_MIN_RAD && tau_p < 0.0) {
-        tau_p = 2.5 * (SLR_GIMBAL_PITCH_MIN_RAD - q_p) - 0.04 * dq_p;
-    } else if (q_p > SLR_GIMBAL_PITCH_MAX_RAD && tau_p > 0.0) {
-        tau_p = 2.5 * (SLR_GIMBAL_PITCH_MAX_RAD - q_p) - 0.04 * dq_p;
+    const double min_soft = SLR_GEN_GIMBAL_PITCH_MIN_RAD + 0.08; /* -0.52 rad */
+    const double max_soft = SLR_GEN_GIMBAL_PITCH_MAX_RAD - 0.08; /* +0.18 rad */
+    double q_pred = q_p + 0.035 * dq_p;
+
+    if (q_p < min_soft || (q_pred < min_soft && dq_p < -0.5)) {
+        double pen = (q_p < min_soft) ? (min_soft - q_p) : 0.0;
+        double pred_pen = (q_pred < min_soft) ? (min_soft - q_pred) : 0.0;
+        double tau_wall = 2.8 * pen + 1.2 * pred_pen - 0.06 * dq_p;
+        if (tau_p < tau_wall) {
+            tau_p = tau_wall;
+        }
+    } else if (q_p > max_soft || (q_pred > max_soft && dq_p > 0.5)) {
+        double pen = (q_p > max_soft) ? (q_p - max_soft) : 0.0;
+        double pred_pen = (q_pred > max_soft) ? (q_pred - max_soft) : 0.0;
+        double tau_wall = -2.8 * pen - 1.2 * pred_pen - 0.06 * dq_p;
+        if (tau_p > tau_wall) {
+            tau_p = tau_wall;
+        }
     }
     *out_tau_pitch = tau_p;
 }
