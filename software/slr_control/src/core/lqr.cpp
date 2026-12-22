@@ -1,8 +1,8 @@
 #include "slr_control/lqr.h"
 #include "generated/slr_lqr_gains_gen.h"
 
-#include <math.h>
-#include <stddef.h>
+#include <cmath>
+#include <cstddef>
 
 static const double SLR_LQR_PI     = 3.14159265358979323846;
 static const double SLR_LQR_TWO_PI = 6.28318530717958647692;
@@ -14,13 +14,8 @@ static double clamp_d(double x, double lo, double hi) {
 }
 
 double slr_wrap_pi(double ang_rad) {
-    while (ang_rad > SLR_LQR_PI) {
-        ang_rad -= SLR_LQR_TWO_PI;
-    }
-    while (ang_rad < -SLR_LQR_PI) {
-        ang_rad += SLR_LQR_TWO_PI;
-    }
-    return ang_rad;
+    if (!std::isfinite(ang_rad)) return 0.0;
+    return std::remainder(ang_rad, SLR_LQR_TWO_PI);
 }
 
 void slr_quat_wxyz_to_euler_zyx(

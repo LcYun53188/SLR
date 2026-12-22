@@ -12,7 +12,12 @@ static const double SLR_BODY_MASS_KG     = SLR_GEN_BODY_MASS_KG;
 static const double SLR_BODY_COM_Z_M     = SLR_GEN_BODY_COM_Z_M;
 static const double SLR_WHEEL_TRACK_M    = SLR_GEN_WHEEL_TRACK_M;
 static const double SLR_GRAVITY_MPS2     = 9.81;
-static const double SLR_ATTITUDE_MAX_RAD = 0.70;
+static const double SLR_ATTITUDE_MAX_RAD     = 0.70;
+static const double SLR_ATTITUDE_INSTANT_RAD = 1.25;
+static const double SLR_ATTITUDE_DEBOUNCE_S  = 0.015;
+static const double SLR_SENSOR_STALE_MAX_S   = 0.050;
+static const double SLR_JUMP_CROUCH_MAX_S    = 3.00;
+static const uint8_t SLR_REC_MAX_RETRIES     = 3u;
 
 /* Phase 4 locomotion limits */
 static const double SLR_MAX_VX_MPS           = 2.20;
@@ -49,7 +54,7 @@ static const double SLR_CLIMB_BLEND_TIME_S       = 0.30;
 static const double SLR_CLIMB_MOUNT_BLANK_S      = 0.25;
 static const double SLR_CLIMB_MOUNT_FN_LOW_N     = 24.0;
 static const double SLR_CLIMB_MOUNT_FN_BLOCK_N   = 32.0;
-static const uint16_t SLR_CLIMB_MOUNT_CONFIRM_TICKS = 100u;
+static const double SLR_CLIMB_MOUNT_CONFIRM_S    = 0.100;
 
 /* Phase 4.6 recovery constants (short-leg tuck-under at L0 = 0.125 m) */
 static const double SLR_REC_DELTA_TUCK_RAD   = -0.82; /* L0 ~= 0.1221 m, q_knee ~= -0.668 rad */

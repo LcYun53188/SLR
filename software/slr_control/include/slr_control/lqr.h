@@ -24,8 +24,8 @@ SLR_API void slr_quat_wxyz_to_euler_zyx(
 SLR_API double slr_wrap_pi(double ang_rad);
 
 /**
- * Evaluate 1000 Hz discrete LQR gain matrix K(L0) (2x6) via quadratic polynomial fit.
- * L0 is clamped to the valid fitted range [0.130, 0.205] m.
+ * Evaluate 1000 Hz discrete LQR gain matrix K(L0) (2x6) via cubic polynomial fit.
+ * L0 is clamped to the valid fitted range [0.110, 0.205] m.
  */
 SLR_API void slr_lqr_eval_gain(double l0_m, double out_k[2][6]);
 
@@ -43,7 +43,7 @@ SLR_API void slr_lqr_compute(
 );
 
 /**
- * Compute dedicated high-Qx recovery-catch LQR outputs at optimal stand-up length L0 = 0.135 m.
+ * Compute dedicated high-Qx recovery-catch LQR outputs at optimal stand-up length L0 = 0.125 m.
  * Used exclusively during SLR_MODE_RECOVERY to minimize horizontal stand-up travel.
  */
 SLR_API void slr_lqr_compute_recovery(

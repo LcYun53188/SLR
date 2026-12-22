@@ -32,16 +32,16 @@ typedef struct {
     double delta_ref_rad;
     double wheel_l0_rad;
     double wheel_r0_rad;
-    uint16_t ready_ticks;
+    double ready_time_s;
     int flip_side;
-    uint16_t upright_ticks;
-    uint16_t flip_stuck_ticks;
-    double pitch_ref_rad;
+    double upright_time_s;
+    double flip_stuck_time_s;
     double roll_ref_rad;
     double blend_tau[SLR_ACT_COUNT];
     uint8_t l0_override_active;
     uint8_t auto_takeover;
     uint16_t auto_stable_ticks;
+    uint8_t retry_count;
     double last_user_l0_m;
     uint8_t last_user_l0_valid;
 } SlrRecoveryState;
@@ -55,8 +55,8 @@ typedef struct {
     double hip_target_rad;
     double delta_ref_rad;
     double blend_tau[SLR_ACT_COUNT];
-    uint16_t ready_ticks;
-    uint16_t mount_confirm_ticks;
+    double ready_time_s;
+    double mount_confirm_time_s;
     uint8_t auto_latched;
     uint8_t auto_triggered;
 } SlrClimbState;
@@ -94,6 +94,16 @@ typedef struct {
     double slope_tau_ff_nm;
     double est_chassis_power_w;
     double power_scale;
+
+    /* Safety watchdog, fault latch & attitude debounce (Sim2Real hardening) */
+    double last_sensor_ts_s;
+    double stale_sensor_time_s;
+    uint8_t has_sensor_ts;
+    uint8_t sensor_ts_advancing;
+    uint8_t fault_latched;
+    uint32_t latched_fault_flags;
+    double att_fault_time_s;
+    double last_tp_hip_lqr_nm;
 
     /* Modular sub-controller states */
     SlrEstimatorState est;

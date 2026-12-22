@@ -26,13 +26,19 @@ int slr_balance_step(
     slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw, &pitch, &roll);
 
     double att_limit = (in_recovery || state->climb.phase != SLR_CLIMB_IDLE) ? 0.85 : SLR_ATTITUDE_MAX_RAD;
-    if (fabs(pitch) > att_limit || fabs(roll) > att_limit) {
-        state->stand_ref_latched = 0u;
-        if (!in_recovery) {
-            state->mode = SLR_MODE_SAFE_STOP;
-            out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
+    double max_att = (fabs(pitch) > fabs(roll)) ? fabs(pitch) : fabs(roll);
+    if (max_att > att_limit) {
+        state->att_fault_time_s += state->dt_s;
+        if (max_att > SLR_ATTITUDE_INSTANT_RAD || state->att_fault_time_s >= SLR_ATTITUDE_DEBOUNCE_S) {
+            state->stand_ref_latched = 0u;
+            if (!in_recovery) {
+                state->mode = SLR_MODE_SAFE_STOP;
+                out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
+            }
+            return 0;
         }
-        return 0;
+    } else {
+        state->att_fault_time_s = 0.0;
     }
 
     slr_leg_fk(
@@ -254,7 +260,6 @@ int slr_balance_step(
     } else {
         state->rec.roll_ref_rad = 0.0;
     }
-    state->rec.pitch_ref_rad = 0.0;
 
     /* Banked-turn automatic Roll feedforward (lean into turn: phi_bank = -k * atan(vx * dyaw / g)) */
     double roll_bank_raw = 0.0;
@@ -355,11 +360,12 @@ int slr_balance_step(
             y_leso[4] = pitch;
             y_leso[5] = dpitch;
             slr_leso_update(&state->leso, state->dt_s, y_leso, state->leso.u_prev[0], state->leso.u_prev[1]);
-            tau_leso_w = -0.25 * state->leso.d_wheel_filt_nm;
-            tau_leso_p = -0.45 * state->leso.d_hip_filt_nm;
         } else {
             slr_leso_decay(&state->leso);
         }
+        /* Always apply decayed LESO feedforward so mode exits fade out smoothly without a torque step */
+        tau_leso_w = -0.25 * state->leso.d_wheel_filt_nm;
+        tau_leso_p = -0.45 * state->leso.d_hip_filt_nm;
 
         /* Hardware-only slope gravity feedforward / anti-rollback observer */
         double theta_slope_ff = 0.0;
@@ -398,7 +404,7 @@ int slr_balance_step(
         double theta_jump_lean = 0.0;
         if (state->jump.phase == SLR_JUMP_CROUCH || state->jump.phase == SLR_JUMP_THRUST) {
             theta_jump_lean = slr_clamp(0.10 * jump_v_fwd, -0.14, 0.14);
-        } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
+        } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_time_s >= 0.010 &&
                    state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Once belly contacts curb, lean chassis forward to shove CoM solidly past curb edge */
             theta_jump_lean = 0.30;
@@ -423,7 +429,7 @@ int slr_balance_step(
             /* Keep riser-slip clamp when slipping/contacting or low-speed; cap runaway on long flat runs */
             double abs_dx = fabs(dx_est);
             if (fabs(state->vx_cmd_mps) <= 0.80 || state->est.slip_detected ||
-                state->climb.mount_confirm_ticks > 0u || abs_dx <= 1.25) {
+                state->climb.mount_confirm_time_s > 0.0 || abs_dx <= 1.25) {
                 dx_for_lqr = slr_clamp(dx_est, -0.80, 0.80);
             } else {
                 double s_cap = slr_clamp((abs_dx - 1.25) / 0.15, 0.0, 1.0);
@@ -457,7 +463,7 @@ int slr_balance_step(
             double push_scale = state->est.slip_detected ? 0.50 : 1.0;
             t_wheel_lqr += push_scale * slr_clamp(0.55 * jump_v_fwd, -0.70, 0.70);
             tp_hip_lqr += (state->est.slip_detected ? 2.0 : 1.5) * dpitch;
-        } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
+        } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_time_s >= 0.010 &&
                    state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Keep wheels pressing into curb riser while shoving belly onto platform */
             t_wheel_lqr += 0.55;
@@ -465,9 +471,12 @@ int slr_balance_step(
         t_wheel_lqr += state->slope_tau_ff_nm + tau_leso_w;
         tp_hip_lqr += tau_leso_p;
 
-        /* Record saturated control input for next-step LESO prediction (anti-windup) */
+        /* Record nominal LQR hip torque; final post-clamp/post-power-limit u_prev is latched in controller.cpp */
+        state->last_tp_hip_lqr_nm = slr_clamp(
+            tp_hip_lqr, -SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_HIP], SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_HIP]
+        );
         state->leso.u_prev[0] = slr_clamp(t_wheel_lqr, -SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_WHEEL], SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_WHEEL]);
-        state->leso.u_prev[1] = slr_clamp(tp_hip_lqr, -SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_HIP], SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_HIP]);
+        state->leso.u_prev[1] = state->last_tp_hip_lqr_nm;
 
         const double f_ff = SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * cos(pitch);
         double df_roll = kp_roll * (roll_ref - roll) - kd_roll * droll - df_cent;

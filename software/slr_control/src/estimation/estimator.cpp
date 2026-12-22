@@ -180,9 +180,23 @@ void slr_estimator_update(
     cr = cos(roll_rad);
     sr = sin(roll_rad);
 
-    ax_b = sensor->imu_acc[0];
-    ay_b = sensor->imu_acc[1];
-    az_b = sensor->imu_acc[2];
+    /* Compensate IMU lever-arm centripetal acceleration: a_hip = a_imu - w x (w x r_imu)
+     * Base IMU position relative to hip axis per docs/conventions.md: (+0.05158, 0.0, +0.01542) m */
+    {
+        const double rx = 0.051580;
+        const double rz = 0.015420;
+        const double wx = sensor->imu_gyro[0];
+        const double wy = sensor->imu_gyro[1];
+        const double wz = sensor->imu_gyro[2];
+        const double w_dot_r = wx * rx + wz * rz;
+        const double w_sq = wx * wx + wy * wy + wz * wz;
+        const double ac_x = wx * w_dot_r - w_sq * rx;
+        const double ac_y = wy * w_dot_r;
+        const double ac_z = wz * w_dot_r - w_sq * rz;
+        ax_b = sensor->imu_acc[0] - ac_x;
+        ay_b = sensor->imu_acc[1] - ac_y;
+        az_b = sensor->imu_acc[2] - ac_z;
+    }
 
     /* Rotate proper acceleration from base_link into yaw-aligned horizontal frame */
     ax_h = ax_b * cp + ay_b * sp * sr + az_b * sp * cr;
@@ -306,7 +320,15 @@ void slr_estimator_update(
     swing_vel_r = kin_r->dl0_mps * sin(theta_r) + kin_r->l0_m * dtheta_r * cos(theta_r);
     swing_vel_avg = 0.5 * (swing_vel_l + swing_vel_r);
 
-    v_body_kin = 0.5 * (v_wheel_l + v_wheel_r) + swing_vel_avg;
+    /* Reject free-spinning airborne wheel in KF observation when only one wheel is grounded,
+     * while keeping swing_vel_avg symmetric so vx_est_mps never step-jumps during rapid bump transitions. */
+    if (est->grounded_left && !est->grounded_right) {
+        v_body_kin = v_wheel_l + swing_vel_l;
+    } else if (est->grounded_right && !est->grounded_left) {
+        v_body_kin = v_wheel_r + swing_vel_r;
+    } else {
+        v_body_kin = 0.5 * (v_wheel_l + v_wheel_r) + swing_vel_avg;
+    }
 
     if (!est->initialized) {
         est->vx_body_est_mps = v_body_kin;
@@ -325,15 +347,20 @@ void slr_estimator_update(
         double p11 = est->kf_p11 + SLR_EST_KF_QB * dt_s;
 
         double innov = v_body_kin - v_pred;
+        double abs_innov = fabs(innov);
         double r_meas;
         if (est->grounded_left && est->grounded_right) {
-            if (fabs(innov) > SLR_EST_SLIP_INNOV_MPS) {
-                est->slip_detected = 1u;
-                r_meas = SLR_EST_KF_R_SLIP;
+            /* Dual-threshold hysteresis slip detector (enter > 0.45 m/s, exit < 0.25 m/s) */
+            if (!est->slip_detected) {
+                if (abs_innov > SLR_EST_SLIP_INNOV_MPS) {
+                    est->slip_detected = 1u;
+                }
             } else {
-                est->slip_detected = 0u;
-                r_meas = SLR_EST_KF_R_GROUND;
+                if (abs_innov < 0.25) {
+                    est->slip_detected = 0u;
+                }
             }
+            r_meas = est->slip_detected ? SLR_EST_KF_R_SLIP : SLR_EST_KF_R_GROUND;
         } else if (est->grounded_left || est->grounded_right) {
             est->slip_detected = 1u;
             r_meas = SLR_EST_KF_R_SINGLE;

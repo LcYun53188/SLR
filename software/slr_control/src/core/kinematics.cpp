@@ -1,8 +1,8 @@
 #include "slr_control/kinematics.h"
 #include "generated/slr_robot_params_gen.h"
 
-#include <math.h>
-#include <stddef.h>
+#include <cmath>
+#include <cstddef>
 
 /*
  * Exact sagittal (X-Z) geometry relative to hip pivot O, imported from
@@ -34,13 +34,8 @@ static void rot_y_2d(double x, double z, double th, double* ox, double* oz) {
 }
 
 static double wrap_pi(double ang) {
-    while (ang > SLR_PI) {
-        ang -= SLR_TWO_PI;
-    }
-    while (ang < -SLR_PI) {
-        ang += SLR_TWO_PI;
-    }
-    return ang;
+    if (!std::isfinite(ang)) return 0.0;
+    return std::remainder(ang, SLR_TWO_PI);
 }
 
 void slr_leg_fk(
@@ -66,8 +61,8 @@ void slr_leg_fk(
     out->jac[1][1] = 0.0;
     out->valid = 0u;
 
-    if (!isfinite(theta_hip_rad) || !isfinite(theta_crank_rad) ||
-        !isfinite(dtheta_hip_radps) || !isfinite(dtheta_crank_radps)) {
+    if (!std::isfinite(theta_hip_rad) || !std::isfinite(theta_crank_rad) ||
+        !std::isfinite(dtheta_hip_radps) || !std::isfinite(dtheta_crank_radps)) {
         return;
     }
 
@@ -200,7 +195,7 @@ void slr_leg_vmc(
     double* out_tau_crank_nm
 ) {
     if (out_tau_hip_nm == NULL || out_tau_crank_nm == NULL) return;
-    if (kin == NULL || !kin->valid || !isfinite(f0_n) || !isfinite(tp_nm)) {
+    if (kin == NULL || !kin->valid || !std::isfinite(f0_n) || !std::isfinite(tp_nm)) {
         *out_tau_hip_nm = 0.0;
         *out_tau_crank_nm = 0.0;
         return;
@@ -223,7 +218,7 @@ void slr_leg_vmc_prioritized(
     double sum0, sum1, max_p, s, s0, s1;
 
     if (out_tau_hip_nm == NULL || out_tau_crank_nm == NULL) return;
-    if (kin == NULL || !kin->valid || !isfinite(f0_n) || !isfinite(tp_nm) || tau_limit_nm <= 0.0) {
+    if (kin == NULL || !kin->valid || !std::isfinite(f0_n) || !std::isfinite(tp_nm) || tau_limit_nm <= 0.0) {
         *out_tau_hip_nm = 0.0;
         *out_tau_crank_nm = 0.0;
         return;

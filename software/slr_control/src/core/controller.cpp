@@ -26,6 +26,15 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->est_chassis_power_w = SLR_PWR_STATIC_W;
     state->power_scale = 1.0;
 
+    state->last_sensor_ts_s = 0.0;
+    state->stale_sensor_time_s = 0.0;
+    state->has_sensor_ts = 0u;
+    state->sensor_ts_advancing = 0u;
+    state->fault_latched = 0u;
+    state->latched_fault_flags = SLR_FAULT_NONE;
+    state->att_fault_time_s = 0.0;
+    state->last_tp_hip_lqr_nm = 0.0;
+
     slr_estimator_reset(&state->est);
     slr_leso_reset(&state->leso);
     slr_jump_reset(&state->jump);
@@ -171,6 +180,7 @@ void slr_controller_step(
         state->mode = SLR_MODE_SAFE_STOP;
         state->stand_ref_latched = 0u;
         state->rec.phase = SLR_REC_IDLE;
+        state->att_fault_time_s = 0.0;
         out_cmd->fault_flags |= SLR_FAULT_INVALID_SENSOR;
         return;
     }
@@ -179,12 +189,53 @@ void slr_controller_step(
         state->mode = SLR_MODE_SAFE_STOP;
         state->stand_ref_latched = 0u;
         state->rec.phase = SLR_REC_IDLE;
+        state->fault_latched = 1u;
+        state->latched_fault_flags |= SLR_FAULT_NAN_DETECTED;
         out_cmd->fault_flags |= SLR_FAULT_NAN_DETECTED;
         return;
     }
 
+    /* Stale sensor timestamp watchdog: catch frozen bus/IMU frames on real hardware */
+    if (!state->has_sensor_ts) {
+        state->last_sensor_ts_s = sensor->timestamp_s;
+        state->stale_sensor_time_s = 0.0;
+        state->has_sensor_ts = 1u;
+    } else if (sensor->timestamp_s > state->last_sensor_ts_s + 1e-9) {
+        state->last_sensor_ts_s = sensor->timestamp_s;
+        state->stale_sensor_time_s = 0.0;
+        state->sensor_ts_advancing = 1u;
+    } else if (state->sensor_ts_advancing) {
+        state->stale_sensor_time_s += state->dt_s;
+        if (state->stale_sensor_time_s >= SLR_SENSOR_STALE_MAX_S) {
+            state->mode = SLR_MODE_SAFE_STOP;
+            state->stand_ref_latched = 0u;
+            state->rec.phase = SLR_REC_IDLE;
+            state->fault_latched = 1u;
+            state->latched_fault_flags |= SLR_FAULT_STALE_SENSOR;
+            out_cmd->fault_flags |= SLR_FAULT_STALE_SENSOR;
+            return;
+        }
+    }
+
     SlrMode prev_mode = state->mode;
     SlrMode req_mode = user_cmd->target_mode;
+
+    /* Latched safety fault policy (HNUST_Dust pattern):
+     * After a hard runtime fault, hold zero-torque SAFE_STOP until the operator explicitly
+     * commands SAFE_STOP (explicit disarm) or enters RECOVERY with valid fresh sensors. */
+    if (state->fault_latched) {
+        if (req_mode == SLR_MODE_SAFE_STOP || req_mode == SLR_MODE_RECOVERY) {
+            state->fault_latched = 0u;
+            state->latched_fault_flags = SLR_FAULT_NONE;
+            state->att_fault_time_s = 0.0;
+            state->rec.retry_count = 0u;
+        } else {
+            state->mode = SLR_MODE_SAFE_STOP;
+            out_cmd->active_mode = SLR_MODE_SAFE_STOP;
+            out_cmd->fault_flags |= state->latched_fault_flags;
+            return;
+        }
+    }
 
     /* Track explicit user leg-length edits so RECOVERY L0 sync persists until user changes L0 */
     double req_l0 = slr_clamp(user_cmd->target_leg_length_m, 0.120, 0.200);
@@ -241,6 +292,7 @@ void slr_controller_step(
 
     if (state->mode != SLR_MODE_RECOVERY && state->climb.phase != SLR_CLIMB_STAND) {
         state->rec.phase = SLR_REC_IDLE;
+        state->rec.retry_count = 0u;
     } else if (state->mode == SLR_MODE_RECOVERY) {
         state->rec.l0_override_active = 1u;
     }
@@ -278,5 +330,22 @@ void slr_controller_step(
         }
     }
     slr_power_limit_apply(state, sensor, eff_cmd.power_limit_w, out_cmd->torque_nm);
+
+    /* Feed post-clamp, post-power-limit applied torques back into LESO for true anti-windup */
+    if (state->leso.initialized) {
+        state->leso.u_prev[0] = 0.5 * (out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] +
+                                       out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL]);
+        state->leso.u_prev[1] = state->last_tp_hip_lqr_nm * state->power_scale;
+    }
+
+    /* Latch hard runtime safety faults so momentary link/trigger glitches cannot auto-rearm */
+    const uint32_t hard_fault_mask =
+        SLR_FAULT_NAN_DETECTED | SLR_FAULT_ATTITUDE_LIMIT |
+        SLR_FAULT_KINEMATICS_SING | SLR_FAULT_STALE_SENSOR;
+    if ((out_cmd->fault_flags & hard_fault_mask) != 0u) {
+        state->fault_latched = 1u;
+        state->latched_fault_flags |= (out_cmd->fault_flags & hard_fault_mask);
+    }
+
     out_cmd->active_mode = state->mode;
 }

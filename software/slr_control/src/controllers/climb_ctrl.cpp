@@ -16,8 +16,8 @@ void slr_climb_reset(SlrClimbState* climb) {
     climb->hip_ref_rad = 0.0;
     climb->hip_target_rad = 0.0;
     climb->delta_ref_rad = 0.0;
-    climb->ready_ticks = 0u;
-    climb->mount_confirm_ticks = 0u;
+    climb->ready_time_s = 0.0;
+    climb->mount_confirm_time_s = 0.0;
     climb->auto_latched = 0u;
     climb->auto_triggered = 0u;
     for (i = 0; i < SLR_ACT_COUNT; ++i) {
@@ -37,7 +37,7 @@ static void enter_climb_retract(
     c->phase = SLR_CLIMB_RETRACT;
     c->phase_time_s = 0.0;
     c->tuck_done = 0u;
-    c->mount_confirm_ticks = 0u;
+    c->mount_confirm_time_s = 0.0;
     c->auto_triggered = is_auto;
     if (is_auto) {
         c->auto_latched = 1u;
@@ -65,8 +65,8 @@ void slr_climb_step(
             c->phase = SLR_CLIMB_MOUNT;
             c->phase_time_s = 0.0;
             c->tuck_done = 0u;
-            c->ready_ticks = 0u;
-            c->mount_confirm_ticks = 0u;
+            c->ready_time_s = 0.0;
+            c->mount_confirm_time_s = 0.0;
             c->auto_triggered = 0u;
         }
     }
@@ -78,8 +78,8 @@ void slr_climb_step(
             c->phase = SLR_CLIMB_IDLE;
             c->phase_time_s = 0.0;
             c->tuck_done = 0u;
-            c->ready_ticks = 0u;
-            c->mount_confirm_ticks = 0u;
+            c->ready_time_s = 0.0;
+            c->mount_confirm_time_s = 0.0;
             c->auto_triggered = 0u;
             slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
             return;
@@ -90,7 +90,7 @@ void slr_climb_step(
                 /* Fallen while holding B -> abort to limp SAFE_STOP (never auto-recover) */
                 c->phase = SLR_CLIMB_IDLE;
                 c->phase_time_s = 0.0;
-                c->mount_confirm_ticks = 0u;
+                c->mount_confirm_time_s = 0.0;
                 c->auto_latched = 1u;
                 state->mode = SLR_MODE_SAFE_STOP;
                 state->stand_ref_latched = 0u;
@@ -107,7 +107,7 @@ void slr_climb_step(
                 /* Exceeded balance attitude guard during mount -> limp SAFE_STOP */
                 c->phase = SLR_CLIMB_IDLE;
                 c->phase_time_s = 0.0;
-                c->mount_confirm_ticks = 0u;
+                c->mount_confirm_time_s = 0.0;
                 c->auto_latched = 1u;
                 state->mode = SLR_MODE_SAFE_STOP;
                 state->stand_ref_latched = 0u;
@@ -154,20 +154,20 @@ void slr_climb_step(
                         int legs_aligned = ((phi_split < 0.25 && fabs(roll_m) < 0.25) || c->phase_time_s > 1.85) ? 1 : 0;
 
                         if ((belly_supported || wheel_blocked) && legs_aligned) {
-                            if (c->mount_confirm_ticks < 60000u) {
-                                c->mount_confirm_ticks++;
+                            if (c->mount_confirm_time_s < 60.0) {
+                                c->mount_confirm_time_s += state->dt_s;
                             }
                         } else if (!legs_aligned && (belly_supported || wheel_blocked)) {
                             /* Pause without decrementing so brief transient splits never block retract */
-                        } else if (c->mount_confirm_ticks > 2u) {
-                            c->mount_confirm_ticks = (uint16_t)(c->mount_confirm_ticks - 2u);
+                        } else if (c->mount_confirm_time_s > 2.0 * state->dt_s) {
+                            c->mount_confirm_time_s -= 2.0 * state->dt_s;
                         } else {
-                            c->mount_confirm_ticks = 0u;
+                            c->mount_confirm_time_s = 0.0;
                         }
 
                         int pitch_over_risk = (pitch_m > 0.58 && sensor->imu_gyro[1] > 3.5 &&
                                                fn_sum < SLR_CLIMB_MOUNT_FN_BLOCK_N) ? 1 : 0;
-                        if (c->mount_confirm_ticks >= SLR_CLIMB_MOUNT_CONFIRM_TICKS ||
+                        if (c->mount_confirm_time_s >= SLR_CLIMB_MOUNT_CONFIRM_S ||
                             pitch_over_risk ||
                             (fabs(pitch_m) > 0.65 && fn_sum < SLR_CLIMB_MOUNT_FN_BLOCK_N)) {
                             enter_climb_retract(c, sensor, 1u);
@@ -206,8 +206,8 @@ void slr_climb_step(
             c->phase = SLR_CLIMB_IDLE;
             c->phase_time_s = 0.0;
             c->tuck_done = 0u;
-            c->ready_ticks = 0u;
-            c->mount_confirm_ticks = 0u;
+            c->ready_time_s = 0.0;
+            c->mount_confirm_time_s = 0.0;
             c->auto_triggered = 0u;
             slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
             return;
@@ -232,7 +232,7 @@ void slr_climb_step(
                 }
                 c->phase = SLR_CLIMB_STAND;
                 c->phase_time_s = 0.0;
-                c->ready_ticks = 0u;
+                c->ready_time_s = 0.0;
             }
         } else {
             SlrLegKinematics kin_l, kin_r;
@@ -323,7 +323,7 @@ void slr_climb_step(
                     slr_estimator_reset(&state->est);
                     c->phase = SLR_CLIMB_STAND;
                     c->phase_time_s = 0.0;
-                    c->ready_ticks = 0u;
+                    c->ready_time_s = 0.0;
                     if (c->auto_triggered) {
                         /* Pre-seed forward pull-in velocity so LQR rolls onto curb instead of backing off */
                         state->vx_cmd_mps = 0.40;
@@ -337,7 +337,7 @@ void slr_climb_step(
             /* Release B -> release climb logic immediately and resume normal balance */
             c->phase = SLR_CLIMB_IDLE;
             c->phase_time_s = 0.0;
-            c->ready_ticks = 0u;
+            c->ready_time_s = 0.0;
             c->auto_triggered = 0u;
             slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
             return;
@@ -378,11 +378,11 @@ void slr_climb_step(
                 }
                 if (c->phase_time_s >= blend_dur &&
                     fabs(pitch_c) < 0.10 && fabs(roll_c) < 0.10) {
-                    c->ready_ticks++;
+                    c->ready_time_s += state->dt_s;
                 } else {
-                    c->ready_ticks = 0u;
+                    c->ready_time_s = 0.0;
                 }
-                if (c->ready_ticks >= 200u || c->phase_time_s >= 0.90) {
+                if (c->ready_time_s >= 0.200 || c->phase_time_s >= 0.90) {
                     c->phase = SLR_CLIMB_IDLE;
                     c->phase_time_s = 0.0;
                 }

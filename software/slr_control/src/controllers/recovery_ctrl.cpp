@@ -49,11 +49,10 @@ void slr_recovery_reset(SlrRecoveryState* rec) {
     rec->delta_ref_rad = 0.0;
     rec->wheel_l0_rad = 0.0;
     rec->wheel_r0_rad = 0.0;
-    rec->ready_ticks = 0u;
+    rec->ready_time_s = 0.0;
     rec->flip_side = 1;
-    rec->upright_ticks = 0u;
-    rec->flip_stuck_ticks = 0u;
-    rec->pitch_ref_rad = 0.0;
+    rec->upright_time_s = 0.0;
+    rec->flip_stuck_time_s = 0.0;
     rec->roll_ref_rad = 0.0;
     for (i = 0; i < SLR_ACT_COUNT; ++i) {
         rec->blend_tau[i] = 0.0;
@@ -61,6 +60,7 @@ void slr_recovery_reset(SlrRecoveryState* rec) {
     rec->l0_override_active = 0u;
     rec->auto_takeover = 0u;
     rec->auto_stable_ticks = 0u;
+    rec->retry_count = 0u;
     rec->last_user_l0_m = 0.175;
     rec->last_user_l0_valid = 0u;
 }
@@ -160,12 +160,17 @@ void slr_recovery_step(
     slr_compute_body_r3_row(sensor->imu_quat, &r31, &r32, &r33);
 
     if (rec->phase == SLR_REC_IDLE) {
+        if (rec->retry_count >= SLR_REC_MAX_RETRIES) {
+            state->mode = SLR_MODE_SAFE_STOP;
+            state->stand_ref_latched = 0u;
+            out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
+            return;
+        }
         rec->phase_time_s = 0.0;
         rec->hip_vel_radps = 0.0;
-        rec->ready_ticks = 0u;
-        rec->upright_ticks = 0u;
-        rec->flip_stuck_ticks = 0u;
-        rec->pitch_ref_rad = 0.0;
+        rec->ready_time_s = 0.0;
+        rec->upright_time_s = 0.0;
+        rec->flip_stuck_time_s = 0.0;
         rec->roll_ref_rad = 0.0;
         state->stand_ref_latched = 0u;
 
@@ -223,7 +228,7 @@ void slr_recovery_step(
                 slr_clamp(14.0 * (th_l + SLR_REC_DELTA_TUCK_RAD - cr_l) - 1.4 * dcr_l, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
             out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK] =
                 slr_clamp(14.0 * (th_r + SLR_REC_DELTA_TUCK_RAD - cr_r) - 1.4 * dcr_r, -SLR_REC_TAU_SWING_MAX_NM, SLR_REC_TAU_SWING_MAX_NM);
-            rec->flip_stuck_ticks = 0u;
+            rec->flip_stuck_time_s = 0.0;
         } else {
             int push_is_left = (rec->flip_side > 0) ? 1 : 0;
             double th_push = push_is_left ? th_l : th_r;
@@ -281,11 +286,11 @@ void slr_recovery_step(
             }
 
             if (at_top && r33 < 0.35 && fabs(dth_push) < 0.15 && fabs(droll) < 0.15) {
-                if (rec->flip_stuck_ticks < 60000u) {
-                    rec->flip_stuck_ticks++;
+                if (rec->flip_stuck_time_s < 60.0) {
+                    rec->flip_stuck_time_s += state->dt_s;
                 }
             } else {
-                rec->flip_stuck_ticks = 0u;
+                rec->flip_stuck_time_s = 0.0;
             }
         }
 
@@ -296,32 +301,34 @@ void slr_recovery_step(
                                fabs(droll) < 0.9 && fabs(dpitch) < 1.5) ? 1 : 0;
         int settled_past_side = (r33 >= 0.35 && fabs(droll) < 0.40 && fabs(dpitch) < 0.80) ? 1 : 0;
         if (settled_upright || settled_past_side) {
-            if (rec->upright_ticks < 60000u) {
-                rec->upright_ticks++;
+            if (rec->upright_time_s < 60.0) {
+                rec->upright_time_s += state->dt_s;
             }
         } else {
-            rec->upright_ticks = (rec->upright_ticks > 2u) ? (uint16_t)(rec->upright_ticks - 2u) : 0u;
+            rec->upright_time_s = (rec->upright_time_s > 2.0 * state->dt_s)
+                                      ? (rec->upright_time_s - 2.0 * state->dt_s) : 0.0;
         }
 
-        uint16_t exit_ticks = settled_upright ? 100u : 180u;
-        if (rec->upright_ticks >= exit_ticks) {
+        double exit_time_s = settled_upright ? 0.100 : 0.180;
+        if (rec->upright_time_s >= exit_time_s) {
             rec->phase = SLR_REC_ALIGN_TUCK;
             rec->phase_time_s = 0.0;
             rec->hip_ref_rad = th_avg;
             rec->hip_vel_radps = 0.0;
             rec->hip_target_rad = th_avg;
             rec->delta_ref_rad = 0.5 * ((cr_l - th_l) + (cr_r - th_r));
-            rec->upright_ticks = 0u;
-            rec->flip_stuck_ticks = 0u;
+            rec->upright_time_s = 0.0;
+            rec->flip_stuck_time_s = 0.0;
             rec->flip_side = 0;
-        } else if ((rec->phase_time_s >= 1.2 || rec->flip_stuck_ticks >= 900u) && r33 < 0.35) {
+        } else if ((rec->phase_time_s >= 1.2 || rec->flip_stuck_time_s >= 0.900) && r33 < 0.35) {
             int face_or_tail_down = (fabs(r31) > 0.75 && fabs(r32) < 0.50) ? 1 : 0;
             if (face_or_tail_down && is_gimbal_in_safe_corridor(q_gyaw, 0.30)) {
                 /* Upright-on-tail/nose posture cannot roll out in FLIP_UPRIGHT; re-enter overhead pushup */
                 rec->phase = SLR_REC_IDLE;
                 rec->phase_time_s = 0.0;
-                rec->flip_stuck_ticks = 0u;
-                rec->upright_ticks = 0u;
+                rec->flip_stuck_time_s = 0.0;
+                rec->upright_time_s = 0.0;
+                if (rec->retry_count < 255u) rec->retry_count++;
                 return;
             }
             rec->flip_side = -rec->flip_side;
@@ -329,7 +336,7 @@ void slr_recovery_step(
             rec->hip_ref_rad = th_next;
             rec->hip_target_rad = th_next + slr_wrap_pi(SLR_PI - th_next);
             rec->phase_time_s = 0.0;
-            rec->flip_stuck_ticks = 0u;
+            rec->flip_stuck_time_s = 0.0;
         }
     } else if (rec->phase == SLR_REC_ALIGN_TUCK) {
         int overhead_pushup = (rec->flip_side == 1 || rec->flip_side == -1) ? 1 : 0;
@@ -337,6 +344,7 @@ void slr_recovery_step(
         if (!overhead_pushup && r33 < 0.35) {
             rec->phase = SLR_REC_IDLE;
             rec->phase_time_s = 0.0;
+            if (rec->retry_count < 255u) rec->retry_count++;
             return;
         }
 
@@ -354,12 +362,12 @@ void slr_recovery_step(
                 rec->hip_ref_rad = th_avg;
                 rec->hip_target_rad = th_avg;
                 rec->phase_time_s = 0.0;
-                rec->upright_ticks = 0u;
-                rec->ready_ticks = 0u;
+                rec->upright_time_s = 0.0;
+                rec->ready_time_s = 0.0;
             } else if (rec->phase_time_s >= 3.2) {
                 rec->phase = SLR_REC_FLIP_UPRIGHT;
                 rec->phase_time_s = 0.0;
-                rec->ready_ticks = 0u;
+                rec->ready_time_s = 0.0;
                 rec->flip_side = (r32 >= 0.0) ? -1 : 1;
                 double th_push = (rec->flip_side > 0) ? th_l : th_r;
                 rec->hip_ref_rad = th_push;
@@ -373,8 +381,8 @@ void slr_recovery_step(
              * into the safe longitudinal corridor (0 or pi) before sweeping legs overhead.
              */
             int gimbal_clear = is_gimbal_in_safe_corridor(q_gyaw, 0.28);
-            if (!gimbal_clear && rec->ready_ticks < 1000u) {
-                rec->ready_ticks++;
+            if (!gimbal_clear && rec->ready_time_s < 1.000) {
+                rec->ready_time_s += state->dt_s;
                 rec->hip_ref_rad = th_avg;
                 double phi_norm = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
                 if (rec->flip_side > 0) {
@@ -496,11 +504,11 @@ void slr_recovery_step(
         int belly_settled = (r33 >= 0.80 && fabs(pitch) < 0.65 &&
                              fabs(sensor->imu_gyro[0]) < 0.8 && fabs(sensor->imu_gyro[1]) < 1.2) ? 1 : 0;
         if (belly_settled) {
-            rec->upright_ticks++;
+            rec->upright_time_s += state->dt_s;
         } else {
-            rec->upright_ticks = 0u;
+            rec->upright_time_s = 0.0;
         }
-        int pitch_settled = (rec->upright_ticks >= 200u) ? 1 : 0;
+        int pitch_settled = (rec->upright_time_s >= 0.200) ? 1 : 0;
 
         if ((tucked && gimbal_ok && pitch_settled && rec->phase_time_s >= 0.35) ||
             (gimbal_ok && pitch_settled && rec->phase_time_s >= 0.90) ||
@@ -520,9 +528,8 @@ void slr_recovery_step(
                     rec->blend_tau[j] = out_cmd->torque_nm[j];
                 }
                 state->l0_cmd_m = slr_clamp(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.115, 0.195);
-                rec->pitch_ref_rad = slr_clamp(pitch, -0.35, 0.35);
                 rec->roll_ref_rad = slr_clamp(roll, -0.25, 0.25);
-                rec->ready_ticks = 0u;
+                rec->ready_time_s = 0.0;
                 state->stand_ref_latched = 0u;
                 slr_estimator_reset(&state->est);
                 rec->phase = SLR_REC_BRACE_LIFT;
@@ -533,6 +540,7 @@ void slr_recovery_step(
         if (r33 < 0.35) {
             rec->phase = SLR_REC_IDLE;
             rec->phase_time_s = 0.0;
+            if (rec->retry_count < 255u) rec->retry_count++;
             return;
         }
 
@@ -605,9 +613,8 @@ void slr_recovery_step(
                 rec->blend_tau[j] = out_cmd->torque_nm[j];
             }
             state->l0_cmd_m = slr_clamp(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.115, 0.195);
-            rec->pitch_ref_rad = slr_clamp(pitch, -0.35, 0.35);
             rec->roll_ref_rad = slr_clamp(roll, -0.25, 0.25);
-            rec->ready_ticks = 0u;
+            rec->ready_time_s = 0.0;
             state->stand_ref_latched = 0u;
             slr_estimator_reset(&state->est);
             rec->phase = SLR_REC_BRACE_LIFT;
@@ -619,9 +626,8 @@ void slr_recovery_step(
                     rec->blend_tau[j] = out_cmd->torque_nm[j];
                 }
                 state->l0_cmd_m = slr_clamp(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.115, 0.195);
-                rec->pitch_ref_rad = slr_clamp(pitch, -0.35, 0.35);
                 rec->roll_ref_rad = slr_clamp(roll, -0.25, 0.25);
-                rec->ready_ticks = 0u;
+                rec->ready_time_s = 0.0;
                 state->stand_ref_latched = 0u;
                 slr_estimator_reset(&state->est);
                 rec->phase = SLR_REC_BRACE_LIFT;
@@ -629,6 +635,7 @@ void slr_recovery_step(
             } else {
                 rec->phase = SLR_REC_IDLE;
                 rec->phase_time_s = 0.0;
+                if (rec->retry_count < 255u) rec->retry_count++;
             }
         }
     } else if (rec->phase == SLR_REC_BRACE_LIFT) {
@@ -651,6 +658,7 @@ void slr_recovery_step(
             rec->phase = SLR_REC_IDLE;
             rec->phase_time_s = 0.0;
             state->stand_ref_latched = 0u;
+            if (rec->retry_count < 255u) rec->retry_count++;
             return;
         }
         /* Keep turret softly locked to safe longitudinal axis during dynamic lift */
@@ -672,13 +680,14 @@ void slr_recovery_step(
         double theta_avg = 0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch;
         if (rec->phase_time_s >= SLR_REC_BLEND_TIME_S &&
             fabs(pitch) < 0.12 && fabs(theta_avg) < 0.16) {
-            rec->ready_ticks++;
+            rec->ready_time_s += state->dt_s;
         } else {
-            rec->ready_ticks = 0u;
+            rec->ready_time_s = 0.0;
         }
-        if (rec->ready_ticks >= 25u || rec->phase_time_s >= 1.2) {
+        if (rec->ready_time_s >= 0.025 || rec->phase_time_s >= 1.2) {
             rec->phase = SLR_REC_LQR_SETTLE;
             rec->phase_time_s = 0.0;
+            rec->retry_count = 0u;
         }
     } else {
         double q_gyaw = sensor->joint_pos[SLR_ACT_GIMBAL_YAW];

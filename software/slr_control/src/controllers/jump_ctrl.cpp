@@ -72,8 +72,8 @@ void slr_jump_update_fsm(
     if (j->phase != SLR_JUMP_IDLE) {
         j->phase_time_s += state->dt_s;
         if (j->phase == SLR_JUMP_CROUCH) {
-            /* Cancel jump immediately if a wheel slips off a step edge while crouching */
-            if (fn_min < 4.0) {
+            /* Cancel jump immediately if a wheel slips off a step edge or crouch trigger sticks */
+            if (fn_min < 4.0 || j->phase_time_s >= SLR_JUMP_CROUCH_MAX_S) {
                 j->phase = SLR_JUMP_IDLE;
                 j->phase_time_s = 0.0;
                 j->cooldown_s = 0.25;

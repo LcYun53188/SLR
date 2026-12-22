@@ -123,6 +123,7 @@ typedef struct {
 #define SLR_FAULT_NAN_DETECTED     (1u << 1)
 #define SLR_FAULT_ATTITUDE_LIMIT   (1u << 2)
 #define SLR_FAULT_KINEMATICS_SING  (1u << 3)
+#define SLR_FAULT_STALE_SENSOR     (1u << 4)
 
 /* Hardware torque limits [N*m] matching slr_robot.xml ctrlrange */
 static const double SLR_TORQUE_LIMIT_NM[SLR_ACT_COUNT] = {
