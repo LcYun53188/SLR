@@ -252,10 +252,13 @@ void slr_climb_step(
                 state->mode = SLR_MODE_SAFE_STOP;
                 out_cmd->fault_flags |= SLR_FAULT_KINEMATICS_SING;
             } else {
-                const double l0_tuck_m = c->auto_triggered ? 0.120 : 0.125;
-                const double phi0_tgt = c->auto_triggered ? -0.22 : 0.0;
+                const double l0_tuck_m = c->auto_triggered ? 0.118 : 0.125;
+                double high_curb_s = slr_clamp((eff_cmd->target_leg_length_m - 0.175) / 0.020, 0.0, 1.0);
+                const double phi0_tgt = c->auto_triggered ? (-0.22 - 0.04 * high_curb_s) : 0.0;
                 double l0_avg_r = 0.5 * (kin_l.l0_m + kin_r.l0_m);
-                if (!c->tuck_done && (l0_avg_r < 0.135 || c->phase_time_s >= 0.22)) {
+                double l0_max_r = (kin_l.l0_m > kin_r.l0_m) ? kin_l.l0_m : kin_r.l0_m;
+                /* Require BOTH legs to tuck cleanly before swinging forward (prevents single-wheel curb snag) */
+                if (!c->tuck_done && (l0_max_r < 0.132 || c->phase_time_s >= 0.24)) {
                     c->tuck_done = 1u;
                 }
 
@@ -286,18 +289,17 @@ void slr_climb_step(
                             &out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK]);
 
                 if (c->auto_triggered) {
-                    if (pitch_r > 0.45 && sensor->imu_gyro[1] > 1.5) {
-                        /* Suppress forward wheel drive when pitching over rapidly */
-                        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
-                        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
-                    } else {
-                        /* Strictly non-negative forward wheel pull so tires roll ONTO the curb lip */
-                        double w_ref = 12.0; /* ~0.66 m/s */
-                        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] =
-                            slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_LEFT_WHEEL]), 0.0, 0.90);
-                        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] =
-                            slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_RIGHT_WHEEL]), 0.0, 0.90);
+                    /* Strictly non-negative forward wheel pull so tires roll ONTO the curb lip;
+                     * only derate near true pitch-over (>0.72 rad) so 120mm mounts never lose pull at 0.55 rad */
+                    double w_ref = c->tuck_done ? (12.0 + 3.0 * high_curb_s) : 12.0;
+                    double tw_max = c->tuck_done ? (0.95 + 0.50 * high_curb_s) : 0.90;
+                    if (pitch_r > 0.72 && sensor->imu_gyro[1] > 2.0) {
+                        tw_max *= 0.35;
                     }
+                    out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] =
+                        slr_clamp(0.12 * (w_ref - sensor->joint_vel[SLR_ACT_LEFT_WHEEL]), 0.0, tw_max);
+                    out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] =
+                        slr_clamp(0.12 * (w_ref - sensor->joint_vel[SLR_ACT_RIGHT_WHEEL]), 0.0, tw_max);
                 } else {
                     out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
                     out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
@@ -310,7 +312,7 @@ void slr_climb_step(
                 );
 
                 double phi0_body_now = slr_wrap_pi(0.5 * (kin_l.phi0_rad + kin_r.phi0_rad));
-                if ((c->tuck_done && fabs(phi0_body_now - phi0_tgt) < 0.16 && c->phase_time_s >= 0.30) ||
+                if ((c->tuck_done && fabs(phi0_body_now - phi0_tgt) < 0.12 && c->phase_time_s >= 0.30) ||
                     c->phase_time_s >= 0.65) {
                     int j;
                     for (j = 0; j < SLR_ACT_COUNT; ++j) {

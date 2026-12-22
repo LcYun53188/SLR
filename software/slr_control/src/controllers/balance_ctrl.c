@@ -460,7 +460,7 @@ int slr_balance_step(
         } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
                    state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Keep wheels pressing into curb riser while shoving belly onto platform */
-            t_wheel_lqr += 0.45;
+            t_wheel_lqr += 0.55;
         }
         t_wheel_lqr += state->slope_tau_ff_nm + tau_leso_w;
         tp_hip_lqr += tau_leso_p;

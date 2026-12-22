@@ -43,7 +43,7 @@ static const double SLR_JUMP_COOLDOWN_S      = 0.40;
 
 /* Phase 6 step-climb constants (B key: hold to climb within [min, max] L0, release to cancel) */
 static const double SLR_CLIMB_MOUNT_MIN_L0_M     = 0.160;
-static const double SLR_CLIMB_MOUNT_MAX_L0_M     = 0.195;
+static const double SLR_CLIMB_MOUNT_MAX_L0_M     = 0.197;
 static const double SLR_CLIMB_STAND_L0_M         = 0.135;
 static const double SLR_CLIMB_BLEND_TIME_S       = 0.30;
 static const double SLR_CLIMB_MOUNT_BLANK_S      = 0.25;
