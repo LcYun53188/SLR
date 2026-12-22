@@ -51,7 +51,7 @@ description: SLR 轮腿机器人项目工作区硬约束（Sim2Real 同构开发
 
 ## 5. Sim2Real 代码隔离与确定性约束
 
-- **零仿真依赖与模块化隔离**：`software/slr_control/` 必须保持纯 C11（仅依赖标准库/静态数学库，MSVC `/W4` 零警告），严禁 `#include <mujoco/...>`、严禁 Python 依赖、严禁在控制循环内进行动态内存分配（`malloc`/`new`）或阻塞 I/O。控制核心按职责拆分为顶层入口 `controller.c` 与独立子控制器（`balance_ctrl.c`、`jump_ctrl.c`、`recovery_ctrl.c`、`climb_ctrl.c`、`gimbal_ctrl.c`），各子模块维护独立静态子状态结构体，避免将新逻辑堆回单体文件。
+- **零仿真依赖与模块化隔离**：`software/slr_control/` 使用嵌入式 C++20（禁用异常 `-fno-exceptions`、禁用 RTTI `-fno-rtti` / `/GR-`，仅依赖标准库/静态数学库，MSVC `/W4` 零警告，对外保留 `extern "C"` ABI 供 Python 仿真与 C 固件调用），严禁 `#include <mujoco/...>`、严禁 Python 依赖、严禁在控制循环内进行动态内存分配（`malloc`/`new`）或阻塞 I/O。控制核心按职责拆分为顶层入口 `controller.cpp` 与独立子控制器（`balance_ctrl.cpp`、`jump_ctrl.cpp`、`recovery_ctrl.cpp`、`climb_ctrl.cpp`、`gimbal_ctrl.cpp`），各子模块维护独立静态子状态结构体，避免将新逻辑堆回单体文件。
 - **跨语言 ABI 安全约束**：`software/slr_sim/slr_bridge.py` 必须通过 `slr_controller_state_size()` 分配不透明 C 状态缓冲，并通过 `slr_controller_get_telemetry()` 读取稳定遥测结构体 `SlrControllerTelemetry`。严禁在 Python ctypes 中逐字段手工镜像内部 `SlrControllerState`，防止内部状态增删导致内存越界或偏移错位。
 - **禁止“上帝视角”真值反馈**：控制器只能读取与实车等价的观测数据（机身 IMU 四元数/角速度/加速度 + 8 个驱动关节编码器位置/速度）。MuJoCo 的 `qpos`/`qvel` 世界坐标真值仅可用于 `software/slr_sim/` 中的离线评分与画图，严禁流入 `software/slr_control/`。
 - **外部参考仓库隔离**：`references/` 目录已纳入 `.gitignore`，仅供本地对照学习，严禁直接照搬外部代码或将其纳入主仓库版本控制。

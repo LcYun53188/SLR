@@ -7,7 +7,8 @@
 | 目录 | 职责 | 依赖要求 |
 | :--- | :--- | :--- |
 | [`slr_description/`](slr_description/README.md) | 单一数据源 `export_data.json`、URDF/MJCF 生成脚本、仿真网格（`.STL`/`.obj`）及 MuJoCo Studio 启动脚本 | 无控制依赖 |
-| `slr_control/` | 纯 C11 闭环控制核心（闭链正/逆运动学、VMC、状态估计、变腿长 LQR、状态机与云台稳像），可直接复用于实车固件 | **零仿真依赖**（仅 C 标准库，无动态内存分配） |
+| `slr_control/` | 嵌入式 C++20 闭环控制核心（闭链正/逆运动学、VMC、状态估计、变腿长 LQR、状态机与云台稳像，保留 `extern "C"` ABI），可直接复用于实车固件 | **零仿真依赖**（禁异常/RTTI，无动态内存分配） |
+| [`slr_firmware/`](slr_firmware/README.md) | DM-MC02（STM32H723VGT6）C++20 固件工程骨架（`arm-none-eabi` CMake/Ninja 工具链、OpenOCD 配置与 HAL 桥接层） | 仅用于实车嵌入式构建与烧录 |
 | [`slr_sim/`](slr_sim/README.md) | Python + MuJoCo 4.2.0 仿真壳、ctypes C11 桥接、MuJoCo Studio 实时交互界面、无头定量验收与 LQR 增益拟合 | 仅用于仿真与离线评估，不进入实车 |
 | `docs/` | [坐标系与单位约定](docs/conventions.md)、[硬件与物理参数映射表](docs/hardware_map.md) | 跨仿真与实车的唯一接口契约 |
 
