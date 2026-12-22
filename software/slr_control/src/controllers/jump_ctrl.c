@@ -22,8 +22,10 @@ void slr_jump_update_fsm(
     const SlrUserCommand* user_cmd,
     int in_recovery,
     int allow_move,
-    double l0_avg,
-    double dl0_avg,
+    double l0_l,
+    double l0_r,
+    double dl0_l,
+    double dl0_r,
     double pitch,
     double dpitch,
     double roll,
@@ -35,6 +37,15 @@ void slr_jump_update_fsm(
     double* out_dl0_air_ref
 ) {
     SlrJumpState* j = &state->jump;
+    const double l0_avg = 0.5 * (l0_l + l0_r);
+    const double dl0_avg = 0.5 * (dl0_l + dl0_r);
+    const double l0_max = (l0_l > l0_r) ? l0_l : l0_r;
+    const double dl0_min = (dl0_l < dl0_r) ? dl0_l : dl0_r;
+    const double l0_diff_abs = fabs(l0_l - l0_r);
+    const double fn_min = (state->est.fn_left_n < state->est.fn_right_n)
+                              ? state->est.fn_left_n : state->est.fn_right_n;
+    const double fn_max = (state->est.fn_left_n > state->est.fn_right_n)
+                              ? state->est.fn_left_n : state->est.fn_right_n;
     *out_dl0_air_ref = 0.0;
 
     if (j->cooldown_s > 0.0) {
@@ -46,8 +57,10 @@ void slr_jump_update_fsm(
     int jump_edge = (user_cmd->jump_trigger && !j->prev_trigger) ? 1 : 0;
     j->prev_trigger = user_cmd->jump_trigger;
 
+    /* Intercept jump if either wheel has slipped off a step edge (fn_min <= 6 N) or legs are heavily split */
     if (!in_recovery && j->phase == SLR_JUMP_IDLE && jump_edge &&
         j->cooldown_s <= 0.0 && !state->est.airborne &&
+        fn_min > 6.0 && l0_diff_abs < 0.065 &&
         fabs(pitch) < 0.25 && fabs(roll) < 0.25 &&
         fabs(dpitch) < 1.8 && fabs(droll) < 1.8) {
         j->phase = SLR_JUMP_CROUCH;
@@ -59,19 +72,33 @@ void slr_jump_update_fsm(
     if (j->phase != SLR_JUMP_IDLE) {
         j->phase_time_s += state->dt_s;
         if (j->phase == SLR_JUMP_CROUCH) {
+            /* Cancel jump immediately if a wheel slips off a step edge while crouching */
+            if (fn_min < 4.0) {
+                j->phase = SLR_JUMP_IDLE;
+                j->phase_time_s = 0.0;
+                j->cooldown_s = 0.25;
+                return;
+            }
             /* Hold Space to crouch & charge; stay crouched until Space is released */
             double max_crouch = 0.45 * state->dt_s;
             state->l0_cmd_m += slr_clamp(SLR_JUMP_CROUCH_L0_M - state->l0_cmd_m, -max_crouch, max_crouch);
             j->takeoff_vx_mps = jump_v_fwd;
             if (!user_cmd->jump_trigger && j->phase_time_s >= 0.12) {
-                j->phase = SLR_JUMP_THRUST;
-                j->phase_time_s = 0.0;
-                state->l0_cmd_m = SLR_JUMP_THRUST_L0_M;
+                if (fn_min > 5.0 && l0_diff_abs < 0.065) {
+                    j->phase = SLR_JUMP_THRUST;
+                    j->phase_time_s = 0.0;
+                    state->l0_cmd_m = SLR_JUMP_THRUST_L0_M;
+                } else {
+                    j->phase = SLR_JUMP_IDLE;
+                    j->phase_time_s = 0.0;
+                    j->cooldown_s = 0.25;
+                }
             }
         } else if (j->phase == SLR_JUMP_THRUST) {
             state->l0_cmd_m = SLR_JUMP_THRUST_L0_M;
             j->takeoff_vx_mps = allow_move ? dx_est : 0.0;
-            if (l0_avg >= 0.196 || state->est.airborne || j->phase_time_s >= 0.18) {
+            /* Exit early if either leg hits upper stop (prevents edge-slip end-stop rebound) */
+            if (l0_avg >= 0.196 || l0_max >= 0.200 || state->est.airborne || j->phase_time_s >= 0.18) {
                 j->phase = SLR_JUMP_AIRBORNE;
                 j->phase_time_s = 0.0;
                 j->air_start_l0_m = slr_clamp(l0_avg, 0.130, 0.205);
@@ -90,17 +117,33 @@ void slr_jump_update_fsm(
                 state->l0_cmd_m = j->air_start_l0_m + (tuck_l0_eff - j->air_start_l0_m) * s;
                 *out_dl0_air_ref = (tuck_l0_eff - j->air_start_l0_m) * ds;
             } else {
-                /* Second half of flight: quintic smooth pre-extend to 0.155 m for compliant touchdown */
+                /* Second half of flight: pre-extend to 0.155 m, plus up to +20 mm extra stroke on high drops */
+                double drop_prep_extra = (t_air > 0.22) ? slr_clamp(0.12 * (t_air - 0.22), 0.0, 0.020) : 0.0;
+                double prep_l0_eff = SLR_JUMP_AIR_PREP_L0_M + drop_prep_extra;
                 double u = (t_air - SLR_JUMP_PREP_START_S) / SLR_JUMP_PREP_DUR_S;
                 double s = slr_quintic_smooth(u);
                 double ds = slr_quintic_smooth_rate(u) / SLR_JUMP_PREP_DUR_S;
-                state->l0_cmd_m = tuck_l0_eff + (SLR_JUMP_AIR_PREP_L0_M - tuck_l0_eff) * s;
-                *out_dl0_air_ref = (SLR_JUMP_AIR_PREP_L0_M - tuck_l0_eff) * ds;
+                state->l0_cmd_m = tuck_l0_eff + (prep_l0_eff - tuck_l0_eff) * s;
+                *out_dl0_air_ref = (prep_l0_eff - tuck_l0_eff) * ds;
             }
-            int landed = (t_air >= 0.08 &&
-                          ((!state->est.airborne && (state->est.fn_left_n + state->est.fn_right_n) > 18.0) ||
+            /* Include single-leg early touchdown detection (fn_max / unexpected compression) and
+             * early severe clip break-out; compare dl0 against commanded *out_dl0_air_ref so
+             * the rapid tuck itself never triggers a false mid-air landing */
+            double dl0_err_avg = dl0_avg - (*out_dl0_air_ref);
+            double dl0_err_min = dl0_min - (*out_dl0_air_ref);
+            int real_compress = (dl0_err_min < -0.25) ? 1 : 0;
+            int single_leg_hit = (t_air >= 0.12 &&
+                                  ((fn_max > 15.0 && (t_air >= 0.18 || real_compress)) ||
+                                   (t_air >= 0.14 && dl0_err_min < -0.50))) ? 1 : 0;
+            int early_clip_hit = (t_air >= 0.05 && fn_max > 22.0 && dl0_err_min < -0.35 &&
+                                  state->est.az_world_mps2 > 8.0) ? 1 : 0;
+            int landed = ((t_air >= 0.12 &&
+                          ((!state->est.airborne && (state->est.fn_left_n + state->est.fn_right_n) > 18.0 &&
+                            (t_air >= 0.18 || real_compress)) ||
                            state->est.az_world_mps2 > 6.0 ||
-                           (t_air >= 0.10 && dl0_avg < -0.35))) ? 1 : 0;
+                           (t_air >= 0.14 && dl0_err_avg < -0.45) ||
+                           single_leg_hit)) ||
+                          early_clip_hit) ? 1 : 0;
             if (landed || t_air >= 0.65) {
                 j->phase = SLR_JUMP_LANDING;
                 j->phase_time_s = 0.0;
@@ -113,10 +156,21 @@ void slr_jump_update_fsm(
             }
         } else if (j->phase == SLR_JUMP_LANDING) {
             double land_tgt = slr_clamp(user_cmd->target_leg_length_m, 0.125, 0.200);
-            double s = slr_quintic_smooth(j->phase_time_s / SLR_JUMP_LAND_DUR_S);
-            state->l0_cmd_m = j->land_start_l0_m + (land_tgt - j->land_start_l0_m) * s;
+            double att_err = (fabs(pitch) > fabs(roll)) ? fabs(pitch) : fabs(roll);
+            if (att_err > 0.20) {
+                /* Hold low CG and track x0 while catching a stumbled / clipped landing */
+                state->x0_m = x_est;
+                double hold_l0 = slr_clamp(j->land_start_l0_m, 0.125, 0.145);
+                double max_hold_step = 0.10 * state->dt_s;
+                state->l0_cmd_m += slr_clamp(hold_l0 - state->l0_cmd_m, -max_hold_step, max_hold_step);
+            } else {
+                double s = slr_quintic_smooth(j->phase_time_s / SLR_JUMP_LAND_DUR_S);
+                double l0_des = j->land_start_l0_m + (land_tgt - j->land_start_l0_m) * s;
+                double max_land_step = 0.40 * state->dt_s;
+                state->l0_cmd_m += slr_clamp(l0_des - state->l0_cmd_m, -max_land_step, max_land_step);
+            }
             if ((j->phase_time_s >= 0.28 && fabs(pitch) < 0.16 && fabs(dl0_avg) < 0.15) ||
-                j->phase_time_s >= 0.45) {
+                j->phase_time_s >= 0.55) {
                 j->phase = SLR_JUMP_IDLE;
                 j->phase_time_s = 0.0;
                 j->cooldown_s = SLR_JUMP_COOLDOWN_S;
@@ -170,8 +224,18 @@ void slr_jump_compute_airborne(
             theta_air_ref = -slr_clamp(0.14 * v_to + v_sgn * drop_extra, -0.26, 0.26);
         }
     }
-    double tp_air = -12.0 * (theta_avg - theta_air_ref) - 0.8 * dtheta_avg
-                    + 1.8 * pitch + 0.25 * dpitch;
+    /* Detect airborne pitch trip (late-jump curb/ground clip) and boost stabilizing reaction torques.
+     * Relax world-leg-angle stiffness (-12*(phi0+pitch)) during a trip so hip reaction torque
+     * does not fight the reaction wheels and pump energy into a forward tumble. */
+    double trip_s = 0.0;
+    if (j->phase == SLR_JUMP_AIRBORNE) {
+        double trip_p = slr_clamp((fabs(pitch) - 0.12) / 0.18, 0.0, 1.0);
+        double trip_dp = slr_clamp((fabs(dpitch) - 1.5) / 2.0, 0.0, 1.0);
+        trip_s = (trip_p > trip_dp) ? trip_p : trip_dp;
+    }
+    double kp_th_air = 12.0 * (1.0 - 0.75 * trip_s);
+    double tp_air = -kp_th_air * (theta_avg - theta_air_ref) - 0.8 * dtheta_avg
+                    + (1.8 + 2.5 * trip_s) * pitch + (0.25 + 0.45 * trip_s) * dpitch;
     *out_tp_l = tp_air + t_split;
     *out_tp_r = tp_air - t_split;
 
@@ -181,9 +245,13 @@ void slr_jump_compute_airborne(
                          sensor->joint_vel[SLR_ACT_LEFT_HIP] + kin_l->dq_knee_radps;
         double w_abs_r = sensor->joint_vel[SLR_ACT_RIGHT_WHEEL] + dpitch +
                          sensor->joint_vel[SLR_ACT_RIGHT_HIP] + kin_r->dq_knee_radps;
-        double tau_rw = 2.0 * pitch + 0.25 * dpitch;
-        *out_tau_wl = slr_clamp(tau_rw - 0.025 * (w_abs_l - w_pre), -1.6, 1.6);
-        *out_tau_wr = slr_clamp(tau_rw - 0.025 * (w_abs_r - w_pre), -1.6, 1.6);
+        double kp_rw = 2.0 + 3.0 * trip_s;
+        double kd_rw = 0.25 + 0.45 * trip_s;
+        double rw_lim = 1.6 + 1.2 * trip_s;
+        double kd_w_track = 0.025 * (1.0 - trip_s);
+        double tau_rw = kp_rw * pitch + kd_rw * dpitch;
+        *out_tau_wl = slr_clamp(tau_rw - kd_w_track * (w_abs_l - w_pre), -rw_lim, rw_lim);
+        *out_tau_wr = slr_clamp(tau_rw - kd_w_track * (w_abs_r - w_pre), -rw_lim, rw_lim);
     } else {
         *out_tau_wl = -0.03 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
         *out_tau_wr = -0.03 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];

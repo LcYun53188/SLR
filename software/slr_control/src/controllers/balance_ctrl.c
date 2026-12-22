@@ -228,7 +228,8 @@ int slr_balance_step(
     double dl0_air_ref = 0.0;
     slr_jump_update_fsm(
         state, user_cmd, in_recovery, allow_move,
-        l0_avg, dl0_avg, pitch, dpitch, roll, droll, yaw, x_est, dx_est, jump_v_fwd,
+        kin_l.l0_m, kin_r.l0_m, kin_l.dl0_mps, kin_r.dl0_mps,
+        pitch, dpitch, roll, droll, yaw, x_est, dx_est, jump_v_fwd,
         &dl0_air_ref
     );
     /*
@@ -471,10 +472,14 @@ int slr_balance_step(
         const double f_ff = SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * cos(pitch);
         double df_roll = kp_roll * (roll_ref - roll) - kd_roll * droll - df_cent;
         if (state->jump.phase == SLR_JUMP_THRUST) {
-            /* Explosive jump thrust with early cut_length to prevent end-stop impact bounce */
-            double boost_eff = (l0_avg < SLR_JUMP_CUT_L0_M) ? SLR_JUMP_THRUST_BOOST_N : 0.0;
-            f0_l = f_ff + 700.0 * (0.215 - kin_l.l0_m) - 10.0 * kin_l.dl0_mps + boost_eff + df_roll;
-            f0_r = f_ff + 700.0 * (0.215 - kin_r.l0_m) - 10.0 * kin_r.dl0_mps + boost_eff - df_roll;
+            /* Common-mode vertical thrust with per-leg top-out cut + enhanced roll damping
+             * so asymmetric step takeoffs do not impart a roll-flip torque */
+            double boost_l = (kin_l.l0_m < SLR_JUMP_CUT_L0_M) ? SLR_JUMP_THRUST_BOOST_N : 0.0;
+            double boost_r = (kin_r.l0_m < SLR_JUMP_CUT_L0_M) ? SLR_JUMP_THRUST_BOOST_N : 0.0;
+            double f_thrust_avg = f_ff + 700.0 * (0.215 - l0_avg) - 10.0 * dl0_avg;
+            double df_roll_thrust = df_roll - 4.0 * droll;
+            f0_l = f_thrust_avg + boost_l + df_roll_thrust;
+            f0_r = f_thrust_avg + boost_r - df_roll_thrust;
         } else {
             /*
              * Adaptive common/differential leg-length decoupling:
@@ -493,7 +498,9 @@ int slr_balance_step(
             double kd_diff = kd_l0 + s_asym * (14.0 - kd_l0);
             double df_roll_eff = df_roll + s_asym * (40.0 * (roll_ref - roll) - 4.0 * droll);
 
-            double f_avg = f_ff + kp_l0 * (l0_ref - l0_avg) - kd_l0 * dl0_avg;
+            double kd_land_extra = (state->jump.phase == SLR_JUMP_LANDING &&
+                                    state->jump.phase_time_s < 0.18 && dl0_avg < 0.0) ? 12.0 : 0.0;
+            double f_avg = f_ff + kp_l0 * (l0_ref - l0_avg) - (kd_l0 + kd_land_extra) * dl0_avg;
             double f_diff = -kp_diff * (0.5 * l0_diff) - kd_diff * (0.5 * dl0_diff);
             f0_l = f_avg + df_roll_eff + f_diff;
             f0_r = f_avg - df_roll_eff - f_diff;
@@ -543,16 +550,29 @@ int slr_balance_step(
             }
         }
 
-        /* Yaw tracking via differential wheel torque (smoothly relaxed during skewed curb alignment) */
+        /* Yaw tracking via differential wheel torque (smoothly relaxed during skewed curb alignment
+         * and during early asymmetric single-leg jump landings) */
+        double yaw_relax_s = climb_align_s;
+        if (state->jump.phase == SLR_JUMP_LANDING && state->jump.phase_time_s < 0.22) {
+            double l0_split_land = fabs(kin_l.l0_m - kin_r.l0_m);
+            double fn_min_land = (state->est.fn_left_n < state->est.fn_right_n)
+                                     ? state->est.fn_left_n : state->est.fn_right_n;
+            double s_l0_land = slr_clamp((l0_split_land - 0.025) / 0.030, 0.0, 1.0);
+            double s_air_land = slr_clamp((8.0 - fn_min_land) / 6.0, 0.0, 1.0);
+            double s_land_yaw = (s_l0_land > s_air_land) ? s_l0_land : s_air_land;
+            if (s_land_yaw > yaw_relax_s) {
+                yaw_relax_s = s_land_yaw;
+            }
+        }
         double t_yaw = 0.0;
-        if (climb_align_s > 0.01) {
-            /* Smoothly shed yaw stiffness so the free wheel naturally rolls flush against the curb riser */
-            state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + climb_align_s * slr_wrap_pi(yaw - state->yaw0_rad));
+        if (yaw_relax_s > 0.01) {
+            /* Smoothly shed yaw stiffness so asymmetric contact never snaps the chassis into a spin */
+            state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + yaw_relax_s * slr_wrap_pi(yaw - state->yaw0_rad));
         }
         if (allow_move && c_mode == SLR_CHASSIS_FOLLOW_GIMBAL) {
             double yaw_err = slr_clamp(follow_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
             state->yaw0_rad = slr_wrap_pi(yaw + yaw_err);
-            const double kp_yaw_follow = 2.0 * (1.0 - climb_align_s);
+            const double kp_yaw_follow = 2.0 * (1.0 - yaw_relax_s);
             const double kd_yaw_follow = 0.30;
             t_yaw = kp_yaw_follow * yaw_err - kd_yaw_follow * dyaw;
         } else {
@@ -565,7 +585,7 @@ int slr_balance_step(
                 state->yaw0_rad = slr_wrap_pi(yaw + yaw_err_clamped);
                 yaw_err = yaw_err_clamped;
             }
-            const double kp_yaw = 1.6 * (1.0 - climb_align_s);
+            const double kp_yaw = 1.6 * (1.0 - yaw_relax_s);
             const double kd_yaw = 0.28;
             t_yaw = kp_yaw * yaw_err + kd_yaw * (state->yaw_rate_cmd_radps - dyaw);
         }
