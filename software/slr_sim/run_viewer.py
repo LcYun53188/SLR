@@ -37,7 +37,19 @@ from slr_bridge import (
     SlrControlBridge,
     SlrUserCommand,
 )
-from studio_panel import SlrControlPanelPlugin, SlrPanelState
+from studio_panel import (
+    CAM_FPV_LOOKAHEAD_M,
+    CAM_FPV_OFFSET_FWD_M,
+    CAM_FPV_OFFSET_UP_M,
+    CAM_MODE_COUNT,
+    CAM_MODE_FPV,
+    CAM_MODE_FREE,
+    CAM_MODE_TP_FAR,
+    CAM_TP_LOOKAT_Z_OFFSET,
+    CAM_TP_PRESETS,
+    SlrControlPanelPlugin,
+    SlrPanelState,
+)
 from verify_headless import init_prone_pose, init_supine_pose
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -167,9 +179,15 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
 
     dt = float(model.opt.timestep)
     base_id = model.body("base_link").id
+    gimbal_imu_site_id = model.site("gimbal_imu").id
 
     init_mode = SLR_MODE_RECOVERY if (args.init_pose.startswith("prone_") or args.init_pose == "supine") else SLR_MODE_STAND
     init_l0 = 0.135 if init_mode == SLR_MODE_RECOVERY else float(np.clip(args.leg_length, 0.135, 0.200))
+    init_base_pos = tuple(float(v) for v in data.xpos[base_id])
+    init_gimu_pos = tuple(float(v) for v in data.site_xpos[gimbal_imu_site_id])
+    init_gimu_xmat = data.site_xmat[gimbal_imu_site_id].reshape(3, 3)
+    init_gimu_fwd = (float(init_gimu_xmat[0, 0]), float(init_gimu_xmat[1, 0]), float(init_gimu_xmat[2, 0]))
+    init_gimu_up = (float(init_gimu_xmat[0, 2]), float(init_gimu_xmat[1, 2]), float(init_gimu_xmat[2, 2]))
     panel_state = SlrPanelState(
         target_mode=init_mode,
         target_l0_m=init_l0,
@@ -177,6 +195,10 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
         delay_ms=int(args.delay_ms),
         reset_pose=args.init_pose,
         terrain_scene=(args.scene == "terrain"),
+        base_pos=init_base_pos,
+        gimbal_imu_pos=init_gimu_pos,
+        gimbal_imu_fwd=init_gimu_fwd,
+        gimbal_imu_up=init_gimu_up,
     )
     panel_plugin = SlrControlPanelPlugin(panel_state)
 
@@ -442,6 +464,27 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                         panel_state.gimbal_rel_yaw_rad = math.atan2(
                             math.sin(float(sensor.joint_pos[6])), math.cos(float(sensor.joint_pos[6]))
                         )
+                        panel_state.base_pos = (
+                            float(data.xpos[base_id, 0]),
+                            float(data.xpos[base_id, 1]),
+                            float(data.xpos[base_id, 2]),
+                        )
+                        panel_state.gimbal_imu_pos = (
+                            float(data.site_xpos[gimbal_imu_site_id, 0]),
+                            float(data.site_xpos[gimbal_imu_site_id, 1]),
+                            float(data.site_xpos[gimbal_imu_site_id, 2]),
+                        )
+                        gimu_xmat = data.site_xmat[gimbal_imu_site_id].reshape(3, 3)
+                        panel_state.gimbal_imu_fwd = (
+                            float(gimu_xmat[0, 0]),
+                            float(gimu_xmat[1, 0]),
+                            float(gimu_xmat[2, 0]),
+                        )
+                        panel_state.gimbal_imu_up = (
+                            float(gimu_xmat[0, 2]),
+                            float(gimu_xmat[1, 2]),
+                            float(gimu_xmat[2, 2]),
+                        )
                         panel_state.dx_start_mm = (float(data.qpos[0]) - x_start) * 1000.0
                         panel_state.vx_est_mps = float(bridge.state.est.vx_est_mps)
                         panel_state.fn_left_n = float(bridge.state.est.fn_left_n)
@@ -477,12 +520,27 @@ def run_classic(model, data, bridge: SlrControlBridge, args) -> int:
 
     dt = float(model.opt.timestep)
     base_id = model.body("base_link").id
+    gimbal_imu_site_id = model.site("gimbal_imu").id
     state = {
         "mode": SLR_MODE_STAND,
         "l0_ref": float(np.clip(args.leg_length, 0.135, 0.200)),
         "roll_ref": 0.0,
         "push_steps": 0,
         "reset_req": False,
+        "cam_mode": CAM_MODE_FREE,
+        "cam_mode_switch": False,
+        "cam_pan_fwd": 0.0,
+        "cam_pan_right": 0.0,
+        "cam_zoom": 0.0,
+        "cam_dyaw": 0.0,
+        "cam_dpitch": 0.0,
+        "tp_offset": [0.0, 0.0],
+        "tp_az_offset": 0.0,
+        "tp_el": CAM_TP_PRESETS[CAM_MODE_TP_FAR][3],
+        "tp_dist": CAM_TP_PRESETS[CAM_MODE_TP_FAR][0],
+        "tp_smooth_pos": [float(data.xpos[base_id, 0]), float(data.xpos[base_id, 1]), float(data.xpos[base_id, 2])],
+        "tp_smooth_yaw": 0.0,
+        "fpv_last_az": 0.0,
     }
 
     def key_callback(keycode: int) -> None:
@@ -501,6 +559,30 @@ def run_classic(model, data, bridge: SlrControlBridge, args) -> int:
             state["mode"] = SLR_MODE_SAFE_STOP if state["mode"] == SLR_MODE_STAND else SLR_MODE_STAND
         elif ch == "R":
             state["reset_req"] = True
+        # Numpad camera controls (GLFW KP_0=320..KP_9=329, KP_MULTIPLY=332, KP_SUBTRACT=333, KP_ADD=334)
+        elif keycode == 332:  # KP_MULTIPLY cycle view & reset
+            state["cam_mode"] = (state["cam_mode"] + 1) % CAM_MODE_COUNT
+            state["cam_mode_switch"] = True
+        elif keycode == 328:  # KP_8 forward
+            state["cam_pan_fwd"] += 0.10
+        elif keycode == 325:  # KP_5 backward
+            state["cam_pan_fwd"] -= 0.10
+        elif keycode == 324:  # KP_4 left
+            state["cam_pan_right"] -= 0.10
+        elif keycode == 326:  # KP_6 right
+            state["cam_pan_right"] += 0.10
+        elif keycode == 334:  # KP_ADD zoom in
+            state["cam_zoom"] -= 0.10
+        elif keycode == 333:  # KP_SUBTRACT zoom out
+            state["cam_zoom"] += 0.10
+        elif keycode == 321:  # KP_1 yaw left
+            state["cam_dyaw"] += 5.0
+        elif keycode == 323:  # KP_3 yaw right
+            state["cam_dyaw"] -= 5.0
+        elif keycode == 322:  # KP_2 pitch up
+            state["cam_dpitch"] += 4.0
+        elif keycode == 320:  # KP_0 pitch down
+            state["cam_dpitch"] -= 4.0
 
     with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
         viewer.cam.azimuth = 135.0
@@ -529,8 +611,128 @@ def run_classic(model, data, bridge: SlrControlBridge, args) -> int:
             mujoco.mj_step(model, data)
             step_idx += 1
             if step_idx % 16 == 0:
-                viewer.cam.lookat[0] = data.qpos[0]
-                viewer.cam.lookat[1] = data.qpos[1]
+                gpos = data.site_xpos[gimbal_imu_site_id]
+                gxmat = data.site_xmat[gimbal_imu_site_id].reshape(3, 3)
+                gfwd = gxmat[:, 0]
+                gup = gxmat[:, 2]
+                dt_cam = 16.0 * dt
+                upright = (float(gup[2]) > 0.65) and (math.hypot(float(gfwd[0]), float(gfwd[1])) > 0.25)
+                if state["cam_mode_switch"]:
+                    state["tp_smooth_pos"] = [
+                        float(data.xpos[base_id, 0]),
+                        float(data.xpos[base_id, 1]),
+                        float(data.xpos[base_id, 2]),
+                    ]
+                    if upright:
+                        state["tp_smooth_yaw"] = math.atan2(float(gfwd[1]), float(gfwd[0]))
+                else:
+                    a_xy = 1.0 - math.exp(-dt_cam / 0.04)
+                    a_z = 1.0 - math.exp(-dt_cam / 0.14)
+                    state["tp_smooth_pos"][0] += a_xy * (float(data.xpos[base_id, 0]) - state["tp_smooth_pos"][0])
+                    state["tp_smooth_pos"][1] += a_xy * (float(data.xpos[base_id, 1]) - state["tp_smooth_pos"][1])
+                    state["tp_smooth_pos"][2] += a_z * (float(data.xpos[base_id, 2]) - state["tp_smooth_pos"][2])
+                    if upright:
+                        ty = math.atan2(float(gfwd[1]), float(gfwd[0]))
+                        dy = math.atan2(math.sin(ty - state["tp_smooth_yaw"]), math.cos(ty - state["tp_smooth_yaw"]))
+                        a_y = 1.0 - math.exp(-dt_cam / 0.08)
+                        state["tp_smooth_yaw"] = math.atan2(
+                            math.sin(state["tp_smooth_yaw"] + a_y * dy),
+                            math.cos(state["tp_smooth_yaw"] + a_y * dy),
+                        )
+
+                cmode = state["cam_mode"]
+                if state["cam_mode_switch"]:
+                    state["cam_mode_switch"] = False
+                    state["tp_offset"] = [0.0, 0.0]
+                    state["tp_az_offset"] = 0.0
+                    state["cam_pan_fwd"] = 0.0
+                    state["cam_pan_right"] = 0.0
+                    state["cam_zoom"] = 0.0
+                    state["cam_dyaw"] = 0.0
+                    state["cam_dpitch"] = 0.0
+                    if cmode in CAM_TP_PRESETS:
+                        state["tp_dist"] = CAM_TP_PRESETS[cmode][0]
+                        state["tp_el"] = CAM_TP_PRESETS[cmode][3]
+                    elif cmode == CAM_MODE_FREE:
+                        dist, _, _, elev = CAM_TP_PRESETS[CAM_MODE_TP_FAR]
+                        viewer.cam.lookat[:] = [
+                            state["tp_smooth_pos"][0],
+                            state["tp_smooth_pos"][1],
+                            state["tp_smooth_pos"][2] + CAM_TP_LOOKAT_Z_OFFSET,
+                        ]
+                        viewer.cam.distance = dist
+                        viewer.cam.azimuth = ((math.degrees(state["tp_smooth_yaw"]) + 180.0) % 360.0) - 180.0
+                        viewer.cam.elevation = elev
+
+                if cmode == CAM_MODE_FPV:
+                    eye = gpos + CAM_FPV_OFFSET_FWD_M * gfwd + CAM_FPV_OFFSET_UP_M * gup
+                    if math.hypot(float(gfwd[0]), float(gfwd[1])) > 0.15:
+                        state["fpv_last_az"] = math.degrees(math.atan2(float(gfwd[1]), float(gfwd[0])))
+                    el_deg = float(np.clip(math.degrees(math.asin(float(np.clip(gfwd[2], -0.999, 0.999)))), -85.0, 85.0))
+                    az_r, el_r = math.radians(state["fpv_last_az"]), math.radians(el_deg)
+                    look_f = np.array([math.cos(el_r) * math.cos(az_r), math.cos(el_r) * math.sin(az_r), math.sin(el_r)])
+                    viewer.cam.lookat[:] = eye + CAM_FPV_LOOKAHEAD_M * look_f
+                    viewer.cam.distance = CAM_FPV_LOOKAHEAD_M
+                    viewer.cam.azimuth = state["fpv_last_az"]
+                    viewer.cam.elevation = el_deg
+                    state["cam_pan_fwd"] = state["cam_pan_right"] = state["cam_zoom"] = 0.0
+                    state["cam_dyaw"] = state["cam_dpitch"] = 0.0
+                elif cmode in CAM_TP_PRESETS:
+                    _, min_d, max_d, _ = CAM_TP_PRESETS[cmode]
+                    cur_az = ((math.degrees(state["tp_smooth_yaw"]) + state["tp_az_offset"] + 180.0) % 360.0) - 180.0
+                    if state["cam_pan_fwd"] != 0.0 or state["cam_pan_right"] != 0.0:
+                        az = math.radians(cur_az)
+                        scale = max(0.45, state["tp_dist"] * 0.65)
+                        df = state["cam_pan_fwd"] * scale
+                        dr = state["cam_pan_right"] * scale
+                        state["tp_offset"][0] = float(
+                            np.clip(state["tp_offset"][0] + df * math.cos(az) + dr * math.sin(az), -2.5, 2.5)
+                        )
+                        state["tp_offset"][1] = float(
+                            np.clip(state["tp_offset"][1] + df * math.sin(az) - dr * math.cos(az), -2.5, 2.5)
+                        )
+                        state["cam_pan_fwd"] = 0.0
+                        state["cam_pan_right"] = 0.0
+                    if state["cam_zoom"] != 0.0:
+                        state["tp_dist"] = float(np.clip(state["tp_dist"] * math.exp(state["cam_zoom"]), min_d, max_d))
+                        state["cam_zoom"] = 0.0
+                    if state["cam_dyaw"] != 0.0:
+                        state["tp_az_offset"] = ((state["tp_az_offset"] + state["cam_dyaw"] + 180.0) % 360.0) - 180.0
+                        cur_az = ((math.degrees(state["tp_smooth_yaw"]) + state["tp_az_offset"] + 180.0) % 360.0) - 180.0
+                        state["cam_dyaw"] = 0.0
+                    if state["cam_dpitch"] != 0.0:
+                        state["tp_el"] = float(np.clip(state["tp_el"] + state["cam_dpitch"], -85.0, 45.0))
+                        state["cam_dpitch"] = 0.0
+                    viewer.cam.lookat[:] = [
+                        state["tp_smooth_pos"][0] + state["tp_offset"][0],
+                        state["tp_smooth_pos"][1] + state["tp_offset"][1],
+                        state["tp_smooth_pos"][2] + CAM_TP_LOOKAT_Z_OFFSET,
+                    ]
+                    viewer.cam.distance = state["tp_dist"]
+                    viewer.cam.azimuth = cur_az
+                    viewer.cam.elevation = state["tp_el"]
+                else:
+                    if state["cam_pan_fwd"] != 0.0 or state["cam_pan_right"] != 0.0:
+                        az = math.radians(float(viewer.cam.azimuth))
+                        scale = max(0.45, float(viewer.cam.distance) * 0.65)
+                        df = state["cam_pan_fwd"] * scale
+                        dr = state["cam_pan_right"] * scale
+                        viewer.cam.lookat[0] += df * math.cos(az) + dr * math.sin(az)
+                        viewer.cam.lookat[1] += df * math.sin(az) - dr * math.cos(az)
+                        state["cam_pan_fwd"] = 0.0
+                        state["cam_pan_right"] = 0.0
+                    if state["cam_zoom"] != 0.0:
+                        viewer.cam.distance = float(
+                            np.clip(viewer.cam.distance * math.exp(state["cam_zoom"]), 0.15, 25.0)
+                        )
+                        state["cam_zoom"] = 0.0
+                    if state["cam_dyaw"] != 0.0:
+                        az = float(viewer.cam.azimuth) + state["cam_dyaw"]
+                        viewer.cam.azimuth = ((az + 180.0) % 360.0) - 180.0
+                        state["cam_dyaw"] = 0.0
+                    if state["cam_dpitch"] != 0.0:
+                        viewer.cam.elevation = float(np.clip(viewer.cam.elevation + state["cam_dpitch"], -89.0, 89.0))
+                        state["cam_dpitch"] = 0.0
                 viewer.sync()
             next_sync += dt
             sleep_s = next_sync - time.perf_counter()

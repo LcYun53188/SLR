@@ -13,8 +13,10 @@ import math
 import threading
 import time
 
+import mujoco
 from mujoco.studio import messages
 from mujoco.studio import plugin
+from mujoco.studio import viewer_protocol
 from mujoco.studio.dear_imgui import dear_imgui as imgui
 
 from slr_bridge import (
@@ -45,6 +47,38 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
 
 
+def _wrap_deg(deg: float) -> float:
+    return ((deg + 180.0) % 360.0) - 180.0
+
+
+CAM_MODE_FREE = 0
+CAM_MODE_FPV = 1
+CAM_MODE_TP_NEAR = 2
+CAM_MODE_TP_MID = 3
+CAM_MODE_TP_FAR = 4
+CAM_MODE_COUNT = 5
+
+CAM_MODE_LABELS = {
+    CAM_MODE_FREE: "Free",
+    CAM_MODE_FPV: "FPV (Gimbal IMU)",
+    CAM_MODE_TP_NEAR: "3rd Near",
+    CAM_MODE_TP_MID: "3rd Mid",
+    CAM_MODE_TP_FAR: "3rd Far",
+}
+
+# Third-person presets: (default_dist_m, min_dist_m, max_dist_m, default_elevation_deg)
+CAM_TP_PRESETS: dict[int, tuple[float, float, float, float]] = {
+    CAM_MODE_TP_NEAR: (0.65, 0.35, 1.00, -16.0),
+    CAM_MODE_TP_MID: (1.25, 0.75, 2.00, -22.0),
+    CAM_MODE_TP_FAR: (2.40, 1.50, 4.50, -28.0),
+}
+CAM_TP_LOOKAT_Z_OFFSET = 0.14
+CAM_FPV_LOOKAHEAD_M = 0.05
+# FPV eye offset in gimbal_imu local frame (+X forward along barrel, +Z above barrel) to clear pitch_link & yaw_link
+CAM_FPV_OFFSET_FWD_M = 0.055
+CAM_FPV_OFFSET_UP_M = 0.055
+
+
 @dataclasses.dataclass
 class SlrPanelState:
     """Thread-safe shared state between the 1000 Hz sim loop and Studio UI thread."""
@@ -66,12 +100,18 @@ class SlrPanelState:
     jump_trigger: bool = False
     climb_trigger: bool = False
     keyboard_enabled: bool = True
+    numpad_camera_enabled: bool = True
     kb_vx_mps: float = 1.20
     kb_yaw_rate_radps: float = 2.40
     kb_gpitch_rate_radps: float = 1.20
     kb_l0_rate_mps: float = 0.12
     kb_roll_rate_radps: float = 0.35
+    cam_move_speed_mps: float = 1.20
+    cam_rot_speed_degps: float = 75.0
+    cam_zoom_rate: float = 1.20
+    cam_mode: int = CAM_MODE_FREE
     kb_active_summary: str = ""
+    cam_active_summary: str = ""
     demo_cycle: bool = False
     delay_ms: int = 0
     push_force_n: float = 15.0
@@ -96,6 +136,10 @@ class SlrPanelState:
     gimbal_yaw_world_rad: float = 0.0
     gimbal_pitch_world_rad: float = 0.0
     gimbal_rel_yaw_rad: float = 0.0
+    base_pos: tuple[float, float, float] = (0.0, 0.0, 0.14)
+    gimbal_imu_pos: tuple[float, float, float] = (0.01, 0.0, 0.33)
+    gimbal_imu_fwd: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    gimbal_imu_up: tuple[float, float, float] = (0.0, 0.0, 1.0)
     dx_start_mm: float = 0.0
     vx_est_mps: float = 0.0
     fn_left_n: float = 20.0
@@ -129,11 +173,262 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
         # Hold-R dead-man's switch for recovery (release before upright -> back to limp SAFE_STOP)
         self._r_holding_recovery = False
         self._r_settled_s = 0.0
+        # Third-person user adjustments (reset whenever switching camera mode with Num *)
+        self._tp_lookat_offset = [0.0, 0.0]
+        self._tp_az_offset_deg = 0.0
+        self._tp_el_deg = CAM_TP_PRESETS[CAM_MODE_TP_FAR][3]
+        self._tp_distance = CAM_TP_PRESETS[CAM_MODE_TP_FAR][0]
+        # Flip-safe smoothed 3rd-person anchor & yaw (prevents camera whip/shake during falls/flips)
+        self._tp_smooth_initialized = False
+        self._tp_smooth_pos = list(panel_state.base_pos)
+        self._tp_smooth_yaw_rad = 0.0
+        self._fpv_last_az_deg = 0.0
+
+    def _ensure_free_cam_type(self, cam: mujoco.MjvCamera) -> None:
+        if cam.type != int(mujoco.mjtCamera.mjCAMERA_FREE):
+            cam.type = int(mujoco.mjtCamera.mjCAMERA_FREE)
+            cam.fixedcamid = -1
+            cam.trackbodyid = -1
+            if self._viewer is not None:
+                self._viewer.camera_index = viewer_protocol.ux.TUMBLE_CAMERA_IDX
+
+    def _update_tp_anchor(self, st: SlrPanelState, dt_ui: float, snap: bool = False) -> None:
+        """Update flip-safe smoothed 3rd-person anchor position and reference yaw."""
+        fx, fy, _ = st.gimbal_imu_fwd
+        _, _, uz = st.gimbal_imu_up
+        fwd_xy = math.hypot(fx, fy)
+        upright = (uz > 0.65) and (fwd_xy > 0.25)
+
+        if snap or not self._tp_smooth_initialized:
+            self._tp_smooth_pos = [st.base_pos[0], st.base_pos[1], st.base_pos[2]]
+            if upright:
+                self._tp_smooth_yaw_rad = math.atan2(fy, fx)
+            elif not self._tp_smooth_initialized:
+                self._tp_smooth_yaw_rad = st.gimbal_yaw_world_rad
+            self._tp_smooth_initialized = True
+            return
+
+        # Smooth XY (fast) and Z (damped against fall/bounce jolts)
+        alpha_xy = 1.0 - math.exp(-dt_ui / 0.04) if dt_ui > 0.0 else 1.0
+        alpha_z = 1.0 - math.exp(-dt_ui / 0.14) if dt_ui > 0.0 else 1.0
+        self._tp_smooth_pos[0] += alpha_xy * (st.base_pos[0] - self._tp_smooth_pos[0])
+        self._tp_smooth_pos[1] += alpha_xy * (st.base_pos[1] - self._tp_smooth_pos[1])
+        self._tp_smooth_pos[2] += alpha_z * (st.base_pos[2] - self._tp_smooth_pos[2])
+
+        # Only track gimbal yaw when upright; freeze yaw during flips/tumbles to avoid wild spinning
+        if upright:
+            target_yaw = math.atan2(fy, fx)
+            alpha_yaw = 1.0 - math.exp(-dt_ui / 0.08) if dt_ui > 0.0 else 1.0
+            self._tp_smooth_yaw_rad = _wrap_pi(
+                self._tp_smooth_yaw_rad + alpha_yaw * _wrap_pi(target_yaw - self._tp_smooth_yaw_rad)
+            )
+
+    def _apply_tp_far_to_camera(self, st: SlrPanelState, cam: mujoco.MjvCamera) -> None:
+        dist, _, _, elev = CAM_TP_PRESETS[CAM_MODE_TP_FAR]
+        self._update_tp_anchor(st, 0.0, snap=True)
+        self._ensure_free_cam_type(cam)
+        cam.lookat[0] = self._tp_smooth_pos[0]
+        cam.lookat[1] = self._tp_smooth_pos[1]
+        cam.lookat[2] = self._tp_smooth_pos[2] + CAM_TP_LOOKAT_Z_OFFSET
+        cam.distance = dist
+        cam.azimuth = _wrap_deg(math.degrees(self._tp_smooth_yaw_rad))
+        cam.elevation = elev
+
+    def _set_cam_mode(self, st: SlrPanelState, new_mode: int) -> None:
+        st.cam_mode = new_mode % CAM_MODE_COUNT
+        self._tp_lookat_offset = [0.0, 0.0]
+        self._tp_az_offset_deg = 0.0
+        self._update_tp_anchor(st, 0.0, snap=True)
+        if st.cam_mode in CAM_TP_PRESETS:
+            dist, _, _, elev = CAM_TP_PRESETS[st.cam_mode]
+            self._tp_distance = dist
+            self._tp_el_deg = elev
+        elif st.cam_mode == CAM_MODE_FREE and self._viewer is not None:
+            # Free view initializes from the 3rd-person Far pose
+            self._apply_tp_far_to_camera(st, self.viewer.camera)
+
+    def _poll_numpad_camera(self, st: SlrPanelState, dt_ui: float) -> None:
+        if self._viewer is None:
+            st.cam_active_summary = ""
+            return
+
+        cam = self.viewer.camera
+        can_read_keys = st.numpad_camera_enabled and not imgui.IsAnyItemActive()
+
+        kp_mul = imgui.IsKeyPressed(imgui.Key.KeypadMultiply, False) if can_read_keys else False
+        if kp_mul:
+            imgui.SetNextFrameWantCaptureKeyboard(True)
+            self._set_cam_mode(st, (st.cam_mode + 1) % CAM_MODE_COUNT)
+
+        kp8 = imgui.IsKeyDown(imgui.Key.Keypad8) if can_read_keys else False
+        kp5 = imgui.IsKeyDown(imgui.Key.Keypad5) if can_read_keys else False
+        kp4 = imgui.IsKeyDown(imgui.Key.Keypad4) if can_read_keys else False
+        kp6 = imgui.IsKeyDown(imgui.Key.Keypad6) if can_read_keys else False
+        kp_add = imgui.IsKeyDown(imgui.Key.KeypadAdd) if can_read_keys else False
+        kp_sub = imgui.IsKeyDown(imgui.Key.KeypadSubtract) if can_read_keys else False
+        kp1 = imgui.IsKeyDown(imgui.Key.Keypad1) if can_read_keys else False
+        kp3 = imgui.IsKeyDown(imgui.Key.Keypad3) if can_read_keys else False
+        kp2 = imgui.IsKeyDown(imgui.Key.Keypad2) if can_read_keys else False
+        kp0 = imgui.IsKeyDown(imgui.Key.Keypad0) if can_read_keys else False
+
+        active: list[str] = []
+        if kp_mul:
+            active.append(f"Num*[{CAM_MODE_LABELS[st.cam_mode]}]")
+        if kp8:
+            active.append("Num8[Fwd]")
+        if kp5:
+            active.append("Num5[Back]")
+        if kp4:
+            active.append("Num4[Left]")
+        if kp6:
+            active.append("Num6[Right]")
+        if kp_add:
+            active.append("Num+[ZoomIn]")
+        if kp_sub:
+            active.append("Num-[ZoomOut]")
+        if kp1:
+            active.append("Num1[YawL]")
+        if kp3:
+            active.append("Num3[YawR]")
+        if kp2:
+            active.append("Num2[Up]")
+        if kp0:
+            active.append("Num0[Down]")
+        st.cam_active_summary = " + ".join(active)
+
+        any_cam_key = kp8 or kp5 or kp4 or kp6 or kp_add or kp_sub or kp1 or kp3 or kp2 or kp0
+        if any_cam_key:
+            imgui.SetNextFrameWantCaptureKeyboard(True)
+
+        # Always keep flip-safe anchor updated in background so mode switches have valid upright yaw
+        self._update_tp_anchor(st, dt_ui, snap=False)
+
+        # --- Mode 1: FPV (mounted above the barrel at gimbal_imu + fwd/up offset) ---
+        if st.cam_mode == CAM_MODE_FPV:
+            self._ensure_free_cam_type(cam)
+            px, py, pz = st.gimbal_imu_pos
+            fx, fy, fz = st.gimbal_imu_fwd
+            ux, uy, uz = st.gimbal_imu_up
+            fnorm = math.sqrt(fx * fx + fy * fy + fz * fz)
+            if fnorm > 1e-6:
+                fx, fy, fz = fx / fnorm, fy / fnorm, fz / fnorm
+            else:
+                fx, fy, fz = 1.0, 0.0, 0.0
+            unorm = math.sqrt(ux * ux + uy * uy + uz * uz)
+            if unorm > 1e-6:
+                ux, uy, uz = ux / unorm, uy / unorm, uz / unorm
+            else:
+                ux, uy, uz = 0.0, 0.0, 1.0
+
+            eye_x = px + CAM_FPV_OFFSET_FWD_M * fx + CAM_FPV_OFFSET_UP_M * ux
+            eye_y = py + CAM_FPV_OFFSET_FWD_M * fy + CAM_FPV_OFFSET_UP_M * uy
+            eye_z = pz + CAM_FPV_OFFSET_FWD_M * fz + CAM_FPV_OFFSET_UP_M * uz
+
+            # Guard azimuth against pole singularity when barrel points nearly vertical during a flip
+            if math.hypot(fx, fy) > 0.15:
+                self._fpv_last_az_deg = math.degrees(math.atan2(fy, fx))
+            el_deg = _clamp(math.degrees(math.asin(_clamp(fz, -0.999, 0.999))), -85.0, 85.0)
+            az_rad = math.radians(self._fpv_last_az_deg)
+            el_rad = math.radians(el_deg)
+            look_fx = math.cos(el_rad) * math.cos(az_rad)
+            look_fy = math.cos(el_rad) * math.sin(az_rad)
+            look_fz = math.sin(el_rad)
+
+            cam.lookat[0] = eye_x + CAM_FPV_LOOKAHEAD_M * look_fx
+            cam.lookat[1] = eye_y + CAM_FPV_LOOKAHEAD_M * look_fy
+            cam.lookat[2] = eye_z + CAM_FPV_LOOKAHEAD_M * look_fz
+            cam.distance = CAM_FPV_LOOKAHEAD_M
+            cam.azimuth = self._fpv_last_az_deg
+            cam.elevation = el_deg
+            return
+
+        # --- Mode 2/3/4: Third-person (Near / Mid / Far) with bounded zoom & flip-safe heading ---
+        if st.cam_mode in CAM_TP_PRESETS:
+            _, min_d, max_d, _ = CAM_TP_PRESETS[st.cam_mode]
+            cur_az_deg = _wrap_deg(math.degrees(self._tp_smooth_yaw_rad) + self._tp_az_offset_deg)
+
+            if kp8 or kp5 or kp4 or kp6:
+                az_rad = math.radians(cur_az_deg)
+                fwd_x, fwd_y = math.cos(az_rad), math.sin(az_rad)
+                right_x, right_y = math.sin(az_rad), -math.cos(az_rad)
+                fwd_dir = (1.0 if kp8 else 0.0) - (1.0 if kp5 else 0.0)
+                right_dir = (1.0 if kp6 else 0.0) - (1.0 if kp4 else 0.0)
+                dist_scale = max(0.45, self._tp_distance * 0.65)
+                step = st.cam_move_speed_mps * dist_scale * dt_ui
+                self._tp_lookat_offset[0] = _clamp(
+                    self._tp_lookat_offset[0] + (fwd_dir * fwd_x + right_dir * right_x) * step, -2.5, 2.5
+                )
+                self._tp_lookat_offset[1] = _clamp(
+                    self._tp_lookat_offset[1] + (fwd_dir * fwd_y + right_dir * right_y) * step, -2.5, 2.5
+                )
+
+            if kp_add or kp_sub:
+                zoom_dir = (1.0 if kp_sub else 0.0) - (1.0 if kp_add else 0.0)
+                self._tp_distance = _clamp(
+                    self._tp_distance * math.exp(zoom_dir * st.cam_zoom_rate * dt_ui), min_d, max_d
+                )
+
+            if kp1 or kp3:
+                yaw_dir = (1.0 if kp1 else 0.0) - (1.0 if kp3 else 0.0)
+                self._tp_az_offset_deg = _wrap_deg(self._tp_az_offset_deg + yaw_dir * st.cam_rot_speed_degps * dt_ui)
+                cur_az_deg = _wrap_deg(math.degrees(self._tp_smooth_yaw_rad) + self._tp_az_offset_deg)
+
+            if kp2 or kp0:
+                pitch_dir = (1.0 if kp2 else 0.0) - (1.0 if kp0 else 0.0)
+                self._tp_el_deg = _clamp(self._tp_el_deg + pitch_dir * st.cam_rot_speed_degps * dt_ui, -85.0, 45.0)
+
+            self._ensure_free_cam_type(cam)
+            cam.lookat[0] = self._tp_smooth_pos[0] + self._tp_lookat_offset[0]
+            cam.lookat[1] = self._tp_smooth_pos[1] + self._tp_lookat_offset[1]
+            cam.lookat[2] = self._tp_smooth_pos[2] + CAM_TP_LOOKAT_Z_OFFSET
+            cam.distance = self._tp_distance
+            cam.azimuth = cur_az_deg
+            cam.elevation = self._tp_el_deg
+            return
+
+        # --- Mode 0: Free camera (manual numpad + native mouse) ---
+        if not any_cam_key:
+            return
+
+        # Moving lookat (8/4/5/6) requires FREE camera mode; release fixed/tracking lock if active.
+        moving_pos = kp8 or kp5 or kp4 or kp6
+        if moving_pos or cam.type == int(mujoco.mjtCamera.mjCAMERA_FIXED):
+            self._ensure_free_cam_type(cam)
+
+        # 8/5/4/6: Horizontal pan relative to current camera heading (azimuth)
+        if moving_pos:
+            az_rad = math.radians(float(cam.azimuth))
+            fwd_x = math.cos(az_rad)
+            fwd_y = math.sin(az_rad)
+            right_x = math.sin(az_rad)
+            right_y = -math.cos(az_rad)
+
+            fwd_dir = (1.0 if kp8 else 0.0) - (1.0 if kp5 else 0.0)
+            right_dir = (1.0 if kp6 else 0.0) - (1.0 if kp4 else 0.0)
+            dist_scale = max(0.45, float(cam.distance) * 0.65)
+            step = st.cam_move_speed_mps * dist_scale * dt_ui
+            cam.lookat[0] += (fwd_dir * fwd_x + right_dir * right_x) * step
+            cam.lookat[1] += (fwd_dir * fwd_y + right_dir * right_y) * step
+
+        # +/-: Exponential zoom (distance)
+        if kp_add or kp_sub:
+            zoom_dir = (1.0 if kp_sub else 0.0) - (1.0 if kp_add else 0.0)
+            cam.distance = _clamp(float(cam.distance) * math.exp(zoom_dir * st.cam_zoom_rate * dt_ui), 0.15, 25.0)
+
+        # 1/3: Yaw left/right (azimuth); 2/0: Pitch up/down (elevation)
+        if kp1 or kp3:
+            yaw_dir = (1.0 if kp1 else 0.0) - (1.0 if kp3 else 0.0)
+            cam.azimuth = _wrap_deg(float(cam.azimuth) + yaw_dir * st.cam_rot_speed_degps * dt_ui)
+        if kp2 or kp0:
+            pitch_dir = (1.0 if kp2 else 0.0) - (1.0 if kp0 else 0.0)
+            cam.elevation = _clamp(float(cam.elevation) + pitch_dir * st.cam_rot_speed_degps * dt_ui, -89.0, 89.0)
 
     def _poll_keyboard(self, st: SlrPanelState) -> None:
         now = time.perf_counter()
         dt_ui = _clamp(now - self._last_kb_time, 0.0, 0.05)
         self._last_kb_time = now
+
+        self._poll_numpad_camera(st, dt_ui)
 
         if not st.keyboard_enabled or imgui.IsAnyItemActive():
             st.jump_trigger = False
@@ -514,6 +809,33 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                     imgui.TextColored(imgui.Vec4(1.0, 0.85, 0.3, 1.0), f"Keys: {st.kb_active_summary}")
                 _, st.kb_vx_mps = imgui.SliderFloat("KB Speed [m/s]", st.kb_vx_mps, 0.40, 2.20, "%.2f")
                 _, st.kb_yaw_rate_radps = imgui.SliderFloat("KB Yaw [rad/s]", st.kb_yaw_rate_radps, 0.50, 4.00, "%.2f")
+
+            _, st.numpad_camera_enabled = imgui.Checkbox("Numpad Camera (* / 8456 / +- / 1230)", st.numpad_camera_enabled)
+            if st.numpad_camera_enabled:
+                imgui.TextColored(
+                    imgui.Vec4(0.65, 0.85, 1.0, 1.0),
+                    f"View [Num *]: {CAM_MODE_LABELS[st.cam_mode]}",
+                )
+                if imgui.RadioButton("Free", st.cam_mode == CAM_MODE_FREE):
+                    self._set_cam_mode(st, CAM_MODE_FREE)
+                imgui.SameLine()
+                if imgui.RadioButton("FPV", st.cam_mode == CAM_MODE_FPV):
+                    self._set_cam_mode(st, CAM_MODE_FPV)
+                imgui.SameLine()
+                if imgui.RadioButton("3rd-N", st.cam_mode == CAM_MODE_TP_NEAR):
+                    self._set_cam_mode(st, CAM_MODE_TP_NEAR)
+                imgui.SameLine()
+                if imgui.RadioButton("3rd-M", st.cam_mode == CAM_MODE_TP_MID):
+                    self._set_cam_mode(st, CAM_MODE_TP_MID)
+                imgui.SameLine()
+                if imgui.RadioButton("3rd-F", st.cam_mode == CAM_MODE_TP_FAR):
+                    self._set_cam_mode(st, CAM_MODE_TP_FAR)
+                imgui.TextColored(
+                    imgui.Vec4(0.65, 0.85, 1.0, 1.0),
+                    "Num *: Cycle/Reset | 8/5/4/6: Move | +/-: Zoom | 1/3/2/0: Dir",
+                )
+                if st.cam_active_summary:
+                    imgui.TextColored(imgui.Vec4(1.0, 0.85, 0.3, 1.0), f"Cam: {st.cam_active_summary}")
 
             _, st.target_vx_mps = imgui.SliderFloat("Vx [m/s]", st.target_vx_mps, -2.20, 2.20, "%+.2f")
             if st.chassis_mode == SLR_CHASSIS_SPIN:
