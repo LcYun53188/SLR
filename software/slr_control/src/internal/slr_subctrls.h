@@ -66,12 +66,13 @@ void slr_jump_compute_airborne(
     double* out_tau_wr
 );
 
-/* LESO disturbance observer (leso.c) */
+/* LESO disturbance observer (leso.cpp) */
 void slr_leso_reset(SlrLesoState* leso);
 void slr_leso_decay(SlrLesoState* leso);
 void slr_leso_update(
     SlrLesoState* leso,
     double dt_s,
+    double l0_m,
     const double y_meas[6],
     double u_wheel_prev_nm,
     double u_hip_prev_nm

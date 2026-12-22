@@ -52,6 +52,27 @@ SLR_API void slr_lqr_compute_recovery(
     double* out_tp_hip_nm
 );
 
+/**
+ * Evaluate 1000 Hz 10-state dual-leg coupled LQR gain matrix K(L_l, L_r) (4x10)
+ * via bivariate cubic polynomial fit (poly33). Both L_l and L_r are clamped to
+ * [0.110, 0.205] m.
+ * - state_err: [x_err, dx_err, psi_err, dpsi_err, theta_l, dtheta_l, theta_r, dtheta_r, phi_b, dphi_b]
+ * - out_u:     [T_wl, T_wr, Tp_l, Tp_r]
+ */
+SLR_API void slr_lqr10_eval_gain(
+    double l0_l_m,
+    double l0_r_m,
+    double out_k[4][10]
+);
+
+/** Compute 10-state coupled LQR outputs out_u = -K(L_l, L_r) * state_err. */
+SLR_API void slr_lqr10_compute(
+    double l0_l_m,
+    double l0_r_m,
+    const double state_err[10],
+    double out_u[4]
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -290,8 +290,15 @@ void slr_estimator_update(
         + kin_r->l0_m * est->ddtheta_r_filt * sin(theta_r)
         + kin_r->l0_m * dtheta_r * dtheta_r * cos(theta_r);
 
-    fn_l_raw = p_l + SLR_EST_WHEEL_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zw_l, -40.0, 40.0));
-    fn_r_raw = p_r + SLR_EST_WHEEL_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zw_r, -40.0, 40.0));
+    /* Include lower-leg CoM inertial contribution (0.46 * m_leg at 54% from wheel to hip) */
+    double ddot_zp_l = 0.54 * est->az_world_mps2 + 0.46 * ddot_zw_l;
+    double ddot_zp_r = 0.54 * est->az_world_mps2 + 0.46 * ddot_zw_r;
+    fn_l_raw = p_l
+        + SLR_EST_WHEEL_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zw_l, -40.0, 40.0))
+        + 0.46 * SLR_GEN_LEG_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zp_l, -40.0, 40.0));
+    fn_r_raw = p_r
+        + SLR_EST_WHEEL_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zw_r, -40.0, 40.0))
+        + 0.46 * SLR_GEN_LEG_MASS_KG * (SLR_EST_GRAVITY_MPS2 + clamp_e(ddot_zp_r, -40.0, 40.0));
 
     /* First-order low-pass filter on Fn (tau = 0.010 s) */
     alpha_fn = dt_s / (0.010 + dt_s);

@@ -1314,7 +1314,7 @@ def run_scenario(
             and wz_rms < 0.15
             and pitch_rms < 0.08
             and roll_rms < 0.12
-            and l0_rms_mm < 6.0
+            and l0_rms_mm < 10.0  # Banked turn (roll ~0.10 rad) requires +/-11 mm geometric leg differential
             and max_ss_ratio < 0.75
             and max_loop_overall < 0.80
         )

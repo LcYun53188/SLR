@@ -14,6 +14,7 @@
 #define SLR_GEN_HALF_BODY_MASS_KG       (1.591983)
 #define SLR_GEN_BODY_IYY_KG_M2          (0.015987)
 #define SLR_GEN_BODY_IYY_HALF_KG_M2     (0.007994)
+#define SLR_GEN_BODY_IZZ_KG_M2          (0.016207)
 #define SLR_GEN_BODY_COM_X_M            (-0.001881)
 #define SLR_GEN_BODY_COM_Z_M            (-0.013283)
 

@@ -131,3 +131,68 @@ void slr_lqr_compute_recovery(
     *out_t_wheel_nm = u0;
     *out_tp_hip_nm = u1;
 }
+
+void slr_lqr10_eval_gain(
+    double l0_l_m,
+    double l0_r_m,
+    double out_k[4][10]
+) {
+    int r, c, k;
+    double ll, lr, ll2, lr2, llr;
+    double basis[10];
+
+    if (out_k == NULL) return;
+    ll = clamp_d(l0_l_m, SLR_GEN_LQR_L0_MIN_M, SLR_GEN_LQR_L0_MAX_M);
+    lr = clamp_d(l0_r_m, SLR_GEN_LQR_L0_MIN_M, SLR_GEN_LQR_L0_MAX_M);
+    ll2 = ll * ll;
+    lr2 = lr * lr;
+    llr = ll * lr;
+
+    basis[0] = 1.0;
+    basis[1] = ll;
+    basis[2] = lr;
+    basis[3] = ll2;
+    basis[4] = llr;
+    basis[5] = lr2;
+    basis[6] = ll2 * ll;
+    basis[7] = ll2 * lr;
+    basis[8] = ll * lr2;
+    basis[9] = lr2 * lr;
+
+    for (r = 0; r < 4; ++r) {
+        for (c = 0; c < 10; ++c) {
+            double acc = 0.0;
+            for (k = 0; k < 10; ++k) {
+                acc += SLR_LQR10_POLY[r][c][k] * basis[k];
+            }
+            out_k[r][c] = acc;
+        }
+    }
+}
+
+void slr_lqr10_compute(
+    double l0_l_m,
+    double l0_r_m,
+    const double state_err[10],
+    double out_u[4]
+) {
+    double k_mat[4][10];
+    int r, c;
+
+    if (out_u == NULL) return;
+    if (state_err == NULL) {
+        for (r = 0; r < 4; ++r) {
+            out_u[r] = 0.0;
+        }
+        return;
+    }
+
+    slr_lqr10_eval_gain(l0_l_m, l0_r_m, k_mat);
+    for (r = 0; r < 4; ++r) {
+        double acc = 0.0;
+        for (c = 0; c < 10; ++c) {
+            acc -= k_mat[r][c] * state_err[c];
+        }
+        out_u[r] = acc;
+    }
+}

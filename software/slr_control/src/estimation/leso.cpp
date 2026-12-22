@@ -33,11 +33,15 @@ void slr_leso_decay(SlrLesoState* leso) {
 void slr_leso_update(
     SlrLesoState* leso,
     double dt_s,
+    double l0_m,
     const double y_meas[6],
     double u_wheel_prev_nm,
     double u_hip_prev_nm
 ) {
     int i, j;
+    int idx = 0;
+    double w = 0.0;
+    double w0, w1;
     double innov[6];
     double z_next[8];
     double alpha;
@@ -57,6 +61,26 @@ void slr_leso_update(
         return;
     }
 
+    /* Piecewise-linear interpolation across 3 leg-length nodes */
+    if (l0_m <= SLR_LESO_L0_NODES[0]) {
+        idx = 0;
+        w = 0.0;
+    } else if (l0_m >= SLR_LESO_L0_NODES[SLR_GEN_LESO_N_NODES - 1]) {
+        idx = SLR_GEN_LESO_N_NODES - 2;
+        w = 1.0;
+    } else {
+        for (i = 0; i < SLR_GEN_LESO_N_NODES - 1; ++i) {
+            if (l0_m <= SLR_LESO_L0_NODES[i + 1]) {
+                idx = i;
+                double span = SLR_LESO_L0_NODES[i + 1] - SLR_LESO_L0_NODES[i];
+                w = (span > 1e-6) ? ((l0_m - SLR_LESO_L0_NODES[i]) / span) : 0.0;
+                break;
+            }
+        }
+    }
+    w0 = 1.0 - w;
+    w1 = w;
+
     for (i = 0; i < 6; ++i) {
         innov[i] = y_meas[i] - leso->z[i];
     }
@@ -64,11 +88,15 @@ void slr_leso_update(
     for (i = 0; i < 8; ++i) {
         double acc = 0.0;
         for (j = 0; j < 8; ++j) {
-            acc += SLR_LESO_AE[i][j] * leso->z[j];
+            double ae_ij = w0 * SLR_LESO_AE_GRID[idx][i][j] + w1 * SLR_LESO_AE_GRID[idx + 1][i][j];
+            acc += ae_ij * leso->z[j];
         }
-        acc += SLR_LESO_BE[i][0] * leso->u_prev[0] + SLR_LESO_BE[i][1] * leso->u_prev[1];
+        double be_i0 = w0 * SLR_LESO_BE_GRID[idx][i][0] + w1 * SLR_LESO_BE_GRID[idx + 1][i][0];
+        double be_i1 = w0 * SLR_LESO_BE_GRID[idx][i][1] + w1 * SLR_LESO_BE_GRID[idx + 1][i][1];
+        acc += be_i0 * leso->u_prev[0] + be_i1 * leso->u_prev[1];
         for (j = 0; j < 6; ++j) {
-            acc += SLR_LESO_L[i][j] * innov[j];
+            double l_ij = w0 * SLR_LESO_L_GRID[idx][i][j] + w1 * SLR_LESO_L_GRID[idx + 1][i][j];
+            acc += l_ij * innov[j];
         }
         z_next[i] = acc;
     }

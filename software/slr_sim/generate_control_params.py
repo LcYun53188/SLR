@@ -35,8 +35,10 @@ G = 9.81
 L0_MIN_M = 0.110
 L0_MAX_M = 0.205
 L0_GRID_N = 20
+L0_10_GRID_N = 10
 L0_REC_M = 0.125
 L0_LESO_M = 0.175
+LESO_L0_NODES = (0.125, 0.165, 0.200)
 
 # Discrete 8-state LESO (Kalman observer) noise tuning at 1000 Hz
 # State: [theta, dtheta, x, dx, phi_b, dphi_b, d_wheel, d_hip]
@@ -52,6 +54,13 @@ R_DIAG = np.array([4.0, 0.8], dtype=np.float64)
 # Dedicated moderate-high-Qx recovery catch weights at L0 = 0.125 m (in-place stand-up without chatter)
 Q_REC_DIAG = np.array([55.0, 2.0, 328.0, 32.2, 172.5, 5.5], dtype=np.float64)
 R_REC_DIAG = np.array([1.74, 0.7], dtype=np.float64)
+
+# 10-state dual-leg coupled LQR weights at 1000 Hz
+# State: [x, dx, psi, dpsi, theta_l, dtheta_l, theta_r, dtheta_r, phi_b, dphi_b]
+# Input: [T_wl, T_wr, Tp_l, Tp_r]
+# Longitudinal weights are exactly 2x single-side Q_DIAG so symmetric subspace matches 6-state LQR
+Q10_DIAG = np.array([50.0, 16.0, 22.0, 1.2, 60.0, 2.0, 60.0, 2.0, 240.0, 8.0], dtype=np.float64)
+R10_DIAG = np.array([4.0, 4.0, 0.8, 0.8], dtype=np.float64)
 
 
 def sha256_short(path: Path) -> str:
@@ -70,10 +79,11 @@ def extract_robot_params() -> dict[str, float]:
     def bcom(name: str) -> np.ndarray:
         return data.xipos[model.body(name).id].copy()
 
-    def lumped_iyy(names: list[str]) -> tuple[float, np.ndarray, float]:
+    def lumped_inertia(names: list[str]) -> tuple[float, np.ndarray, float, float]:
         mass_total = float(sum(model.body_mass[model.body(n).id] for n in names))
         com_total = sum(model.body_mass[model.body(n).id] * bcom(n) for n in names) / mass_total
         iyy = 0.0
+        izz = 0.0
         for n in names:
             bid = model.body(n).id
             m = float(model.body_mass[bid])
@@ -81,10 +91,11 @@ def extract_robot_params() -> dict[str, float]:
             i_world = rot @ np.diag(model.body_inertia[bid]) @ rot.T
             dr = bcom(n) - com_total
             iyy += float(i_world[1, 1]) + m * float(dr[0] ** 2 + dr[2] ** 2)
-        return mass_total, com_total, iyy
+            izz += float(i_world[2, 2]) + m * float(dr[0] ** 2 + dr[1] ** 2)
+        return mass_total, com_total, iyy, izz
 
     # 1. Body + gimbal lumped parameters
-    m_body, com_body, iyy_body = lumped_iyy(["base_link", "yaw_link", "pitch_link"])
+    m_body, com_body, iyy_body, izz_body = lumped_inertia(["base_link", "yaw_link", "pitch_link"])
     hip_pos_l = bpos("left_thigh")
     hip_pos_r = bpos("right_thigh")
     hip_mid = 0.5 * (hip_pos_l + hip_pos_r)
@@ -93,7 +104,7 @@ def extract_robot_params() -> dict[str, float]:
 
     # 2. Single leg lumped parameters + armature & L0-varying inertia/CoM curve
     leg_links = ["left_thigh", "left_shank", "left_lever", "left_upper_short", "left_crank", "left_lower_short"]
-    m_leg, com_leg_home, iyy_leg = lumped_iyy(leg_links)
+    m_leg, com_leg_home, iyy_leg, _ = lumped_inertia(leg_links)
     hip_jid = model.joint("left_hip_joint").id
     crank_jid = model.joint("left_crank_joint").id
     armature_hip = float(model.dof_armature[int(model.jnt_dofadr[hip_jid])])
@@ -131,7 +142,7 @@ def extract_robot_params() -> dict[str, float]:
             w_p = bpos("left_wheel")
             l0_cur = float(np.hypot(w_p[0] - o_p[0], w_p[2] - o_p[2]))
             if 0.105 <= l0_cur <= 0.210:
-                _, com_cur, iyy_cur = lumped_iyy(leg_links)
+                _, com_cur, iyy_cur, _ = lumped_inertia(leg_links)
                 # Projection of (com_cur - wheel_pos) along wheel->hip virtual leg axis
                 u_leg = (o_p - w_p)
                 u_norm = float(np.hypot(u_leg[0], u_leg[2]))
@@ -191,6 +202,7 @@ def extract_robot_params() -> dict[str, float]:
         "m_half": 0.5 * m_body,
         "iyy_body": iyy_body,
         "iyy_body_half": 0.5 * iyy_body,
+        "izz_body": izz_body,
         "body_com_x": body_com_x_rel_hip,
         "body_com_z": body_com_z_rel_hip,
         "m_leg": m_leg,
@@ -323,9 +335,174 @@ def compute_lqr_tables(p: dict[str, float]) -> tuple[np.ndarray, np.ndarray, flo
     return coeffs, k_rec, max_rho, max_fit_rel_err, rho_rec
 
 
-def compute_leso_matrices(p: dict[str, float], dt: float = 0.001, iters: int = 5000) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+def linearize_wlip_10(l_l: float, l_r: float, p: dict[str, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Linearize 5-DOF / 10-state dual-leg wheel-legged robot around upright equilibrium.
+
+    Generalized coordinates: q = [x, psi, theta_l, theta_r, phi_b]^T
+    State vector (10):       X = [x, dx, psi, dpsi, theta_l, dtheta_l, theta_r, dtheta_r, phi_b, dphi_b]^T
+    Input vector (4):        u = [T_wl, T_wr, Tp_l, Tp_r]^T
+    """
+    m_b = p["m_body"]
+    i_b = p["iyy_body"]
+    i_zz = p["izz_body"]
+    l_m = p["body_com_z"]
+    m_p = p["m_leg"]
+    i_p = p["iyy_leg"]
+    m_w = p["m_wheel"]
+    i_w = p["i_wheel_eff"]
+    r_w = p["r_wheel"]
+    r_l = 0.5 * p["wheel_track"]
+
+    m_w_eff = m_w + i_w / (r_w * r_w)
+    lp_l = 0.54 * l_l
+    lp_r = 0.54 * l_r
+
+    # Jacobian rows for kinetic energy components in q = [x, psi, theta_l, theta_r, phi_b]
+    j_xl = np.array([1.0, -r_l, 0.0, 0.0, 0.0], dtype=np.float64)
+    j_xr = np.array([1.0, +r_l, 0.0, 0.0, 0.0], dtype=np.float64)
+    j_xpl = np.array([1.0, -r_l, lp_l, 0.0, 0.0], dtype=np.float64)
+    j_xpr = np.array([1.0, +r_l, 0.0, lp_r, 0.0], dtype=np.float64)
+    j_xb = np.array([1.0, 0.0, 0.5 * l_l, 0.5 * l_r, l_m], dtype=np.float64)
+    j_psib = np.array([0.0, 1.0, -0.5 * l_l / r_l, +0.5 * l_r / r_l, 0.0], dtype=np.float64)
+
+    m_mat = (
+        m_w_eff * (np.outer(j_xl, j_xl) + np.outer(j_xr, j_xr))
+        + m_p * (np.outer(j_xpl, j_xpl) + np.outer(j_xpr, j_xpr))
+        + m_b * np.outer(j_xb, j_xb)
+        + i_zz * np.outer(j_psib, j_psib)
+    )
+    m_mat[2, 2] += i_p
+    m_mat[3, 3] += i_p
+    m_mat[4, 4] += i_b
+
+    g_mat = np.diag([
+        0.0,
+        0.0,
+        (m_p * lp_l + 0.5 * m_b * l_l) * G,
+        (m_p * lp_r + 0.5 * m_b * l_r) * G,
+        m_b * l_m * G,
+    ])
+    b_q = np.array([
+        [1.0 / r_w,   1.0 / r_w,  0.0,  0.0],
+        [-r_l / r_w, +r_l / r_w,  0.0,  0.0],
+        [-1.0,        0.0,        1.0,  0.0],
+        [ 0.0,       -1.0,        0.0,  1.0],
+        [ 0.0,        0.0,       -1.0, -1.0],
+    ], dtype=np.float64)
+
+    m_inv = np.linalg.inv(m_mat)
+    a_q = m_inv @ g_mat
+    b_u = m_inv @ b_q
+
+    a_mat = np.zeros((10, 10), dtype=np.float64)
+    b_mat = np.zeros((10, 4), dtype=np.float64)
+    for i_q in range(5):
+        a_mat[2 * i_q, 2 * i_q + 1] = 1.0
+        for j_q in range(5):
+            a_mat[2 * i_q + 1, 2 * j_q] = a_q[i_q, j_q]
+        b_mat[2 * i_q + 1, :] = b_u[i_q, :]
+    return a_mat, b_mat
+
+
+def solve_dare_general(
+    a_mat: np.ndarray,
+    b_mat: np.ndarray,
+    q_mat: np.ndarray,
+    r_diag: np.ndarray,
+    dt: float = 0.001,
+    iters: int = 6000,
+) -> tuple[np.ndarray, float]:
+    n = a_mat.shape[0]
+    q_mat = np.diag(q_mat) if q_mat.ndim == 1 else np.asarray(q_mat, dtype=np.float64)
+    r_mat = np.diag(r_diag)
+    a2 = a_mat @ a_mat
+    a3 = a2 @ a_mat
+    ad = np.eye(n) + a_mat * dt + 0.5 * a2 * (dt**2) + (1.0 / 6.0) * a3 * (dt**3)
+    bd = (np.eye(n) * dt + 0.5 * a_mat * (dt**2) + (1.0 / 6.0) * a2 * (dt**3)) @ b_mat
+
+    p_mat = q_mat.copy()
+    k_mat = np.zeros((b_mat.shape[1], n), dtype=np.float64)
+    for _ in range(iters):
+        bt_p = bd.T @ p_mat
+        k_mat = np.linalg.solve(r_mat + bt_p @ bd, bt_p @ ad)
+        p_new = q_mat + ad.T @ p_mat @ (ad - bd @ k_mat)
+        p_new = 0.5 * (p_new + p_new.T)
+        if np.max(np.abs(p_new - p_mat)) < 1e-11:
+            p_mat = p_new
+            break
+        p_mat = p_new
+    rho = float(np.max(np.abs(np.linalg.eigvals(ad - bd @ k_mat))))
+    return k_mat, rho
+
+
+def build_q10_matrix() -> np.ndarray:
+    """10-state Q matrix (exact 2x energy match with proven 6-state LQR on symmetric motion)."""
+    return np.diag(Q10_DIAG).astype(np.float64)
+
+
+def compute_lqr10_tables(p: dict[str, float]) -> tuple[np.ndarray, float, float]:
+    l_grid = np.linspace(L0_MIN_M, L0_MAX_M, L0_10_GRID_N)
+    n_pts = L0_10_GRID_N * L0_10_GRID_N
+    design = np.zeros((n_pts, 10), dtype=np.float64)
+    k_flat = np.zeros((n_pts, 4, 10), dtype=np.float64)
+    q10_mat = build_q10_matrix()
+    max_rho = 0.0
+
+    row = 0
+    for ll in l_grid:
+        for lr in l_grid:
+            a_mat, b_mat = linearize_wlip_10(float(ll), float(lr), p)
+            k_mat, rho = solve_dare_general(a_mat, b_mat, q10_mat, R10_DIAG, dt=0.001)
+            k_flat[row] = k_mat
+            max_rho = max(max_rho, rho)
+            design[row] = [
+                1.0, ll, lr,
+                ll * ll, ll * lr, lr * lr,
+                ll**3, ll * ll * lr, ll * lr * lr, lr**3,
+            ]
+            row += 1
+
+    coeffs = np.zeros((4, 10, 10), dtype=np.float64)
+    max_rel_err = 0.0
+    for r in range(4):
+        for c in range(10):
+            y = k_flat[:, r, c]
+            beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+            coeffs[r, c] = beta
+            pred = design @ beta
+            denom = max(float(np.max(np.abs(y))), 1e-3)
+            rel_err = float(np.max(np.abs(pred - y))) / denom
+            max_rel_err = max(max_rel_err, rel_err)
+
+    return coeffs, max_rho, max_rel_err
+
+
+def compute_leso_grid(
+    p: dict[str, float],
+    dt: float = 0.001,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    n_nodes = len(LESO_L0_NODES)
+    ae_grid = np.zeros((n_nodes, 8, 8), dtype=np.float64)
+    be_grid = np.zeros((n_nodes, 8, 2), dtype=np.float64)
+    l_grid = np.zeros((n_nodes, 8, 6), dtype=np.float64)
+    max_rho = 0.0
+    for idx, l0 in enumerate(LESO_L0_NODES):
+        ae, be, l_obs, rho = compute_leso_matrices(p, l0=l0, dt=dt)
+        ae_grid[idx] = ae
+        be_grid[idx] = be
+        l_grid[idx] = l_obs
+        max_rho = max(max_rho, rho)
+    return ae_grid, be_grid, l_grid, max_rho
+
+
+def compute_leso_matrices(
+    p: dict[str, float],
+    l0: float = L0_LESO_M,
+    dt: float = 0.001,
+    iters: int = 5000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Build 8-state discrete LESO (Ae, Be, L) via steady-state Kalman observer DARE."""
-    a_mat, b_mat = linearize_wlip(L0_LESO_M, p)
+    a_mat, b_mat = linearize_wlip(l0, p)
     a2 = a_mat @ a_mat
     a3 = a2 @ a_mat
     ad = np.eye(6) + a_mat * dt + 0.5 * a2 * (dt**2) + (1.0 / 6.0) * a3 * (dt**3)
@@ -377,6 +554,7 @@ def render_robot_params_header(p: dict[str, float], json_hash: str, xml_hash: st
 #define SLR_GEN_HALF_BODY_MASS_KG       ({p['m_half']:.6f})
 #define SLR_GEN_BODY_IYY_KG_M2          ({p['iyy_body']:.6f})
 #define SLR_GEN_BODY_IYY_HALF_KG_M2     ({p['iyy_body_half']:.6f})
+#define SLR_GEN_BODY_IZZ_KG_M2          ({p['izz_body']:.6f})
 #define SLR_GEN_BODY_COM_X_M            ({p['body_com_x']:+.6f})
 #define SLR_GEN_BODY_COM_Z_M            ({p['body_com_z']:+.6f})
 
@@ -423,23 +601,29 @@ def render_lqr_gains_header(
     max_rho: float,
     max_fit_rel_err: float,
     rho_rec: float,
-    leso_ae: np.ndarray,
-    leso_be: np.ndarray,
-    leso_l: np.ndarray,
-    rho_obs: float,
+    coeffs10: np.ndarray,
+    max_rho10: float,
+    max_fit_rel_err10: float,
+    leso_ae_grid: np.ndarray,
+    leso_be_grid: np.ndarray,
+    leso_l_grid: np.ndarray,
+    rho_obs_max: float,
     json_hash: str,
     xml_hash: str,
 ) -> str:
+    n_leso = len(LESO_L0_NODES)
+    leso_nodes_str = ", ".join(f"{v:.6f}" for v in LESO_L0_NODES)
     lines = [
         "/*",
         " * AUTO-GENERATED FILE -- DO NOT EDIT MANUALLY.",
         " * Generator: software/slr_sim/generate_control_params.py",
         f" * Sources: export_data.json ({json_hash}), slr_robot.xml ({xml_hash})",
-        f" * 1000 Hz DARE over L0 in [{L0_MIN_M:.3f}, {L0_MAX_M:.3f}] m ({L0_GRID_N} pts, cubic fit)",
-        f" * Max closed-loop spectral radius rho = {max_rho:.6f}",
-        f" * Max cubic fit relative error        = {max_fit_rel_err:.3e}",
+        f" * 6-state 1000 Hz DARE over L0 in [{L0_MIN_M:.3f}, {L0_MAX_M:.3f}] m ({L0_GRID_N} pts, cubic fit)",
+        f" *   Max closed-loop spectral radius rho = {max_rho:.6f}, cubic fit rel err = {max_fit_rel_err:.3e}",
+        f" * 10-state 1000 Hz DARE over (Ll, Lr) in [{L0_MIN_M:.3f}, {L0_MAX_M:.3f}]^2 m ({L0_10_GRID_N}x{L0_10_GRID_N}, poly33)",
+        f" *   Max closed-loop spectral radius rho = {max_rho10:.6f}, poly33 fit rel err = {max_fit_rel_err10:.3e}",
         f" * Recovery catch (L0 = {L0_REC_M:.3f} m) rho = {rho_rec:.6f}",
-        f" * 8-state LESO (L0 = {L0_LESO_M:.3f} m) observer rho = {rho_obs:.6f}",
+        f" * 8-state LESO ({n_leso} nodes: {leso_nodes_str}) max observer rho = {rho_obs_max:.6f}",
         " */",
         "",
         "#ifndef SLR_INTERNAL_LQR_GAINS_GEN_H",
@@ -449,7 +633,7 @@ def render_lqr_gains_header(
         f"#define SLR_GEN_LQR_L0_MAX_M ({L0_MAX_M:.6f})",
         "",
         "#ifndef SLR_USE_LESO_ONLY",
-        "/* K_ij(L0) = c0 + c1*L0 + c2*L0^2 + c3*L0^3 */",
+        "/* 6-state K_ij(L0) = c0 + c1*L0 + c2*L0^2 + c3*L0^3 */",
         "static const double SLR_LQR_POLY[2][6][4] = {",
     ]
     for r in range(2):
@@ -457,6 +641,22 @@ def render_lqr_gains_header(
         for c in range(6):
             c0, c1, c2, c3 = coeffs[r, c]
             lines.append(f"        {{{c0:+.8f}, {c1:+.8f}, {c2:+.8f}, {c3:+.8f}}},")
+        lines.append("    },")
+    lines.append("};")
+    lines.append("")
+    lines.append(
+        "/* 10-state K_ij(Ll, Lr) = dot(poly33, [1, Ll, Lr, Ll^2, Ll*Lr, Lr^2, Ll^3, Ll^2*Lr, Ll*Lr^2, Lr^3]) */"
+    )
+    lines.append(
+        "/* State: [x, dx, psi, dpsi, theta_l, dtheta_l, theta_r, dtheta_r, phi_b, dphi_b] */"
+    )
+    lines.append("/* Input: [T_wl, T_wr, Tp_l, Tp_r] */")
+    lines.append("static const double SLR_LQR10_POLY[4][10][10] = {")
+    for r in range(4):
+        lines.append("    {")
+        for c in range(10):
+            vals = ", ".join(f"{coeffs10[r, c, k]:+.8f}" for k in range(10))
+            lines.append(f"        {{{vals}}},")
         lines.append("    },")
     lines.append("};")
     lines.append("")
@@ -469,23 +669,35 @@ def render_lqr_gains_header(
     lines.append("#endif /* SLR_USE_LESO_ONLY */")
     lines.append("")
     lines.append("#ifdef SLR_USE_LESO_ONLY")
-    lines.append(f"/* 8-state discrete LESO matrices at L0 = {L0_LESO_M:.3f} m (1000 Hz) */")
-    lines.append("static const double SLR_LESO_AE[8][8] = {")
-    for r in range(8):
-        vals = ", ".join(f"{leso_ae[r, c]:+.8f}" for c in range(8))
-        lines.append(f"    {{{vals}}},")
+    lines.append(f"#define SLR_GEN_LESO_N_NODES ({n_leso})")
+    lines.append(f"static const double SLR_LESO_L0_NODES[{n_leso}] = {{{leso_nodes_str}}};")
+    lines.append("")
+    lines.append(f"/* 8-state discrete LESO matrices across {n_leso} leg-length nodes (1000 Hz) */")
+    lines.append(f"static const double SLR_LESO_AE_GRID[{n_leso}][8][8] = {{")
+    for idx in range(n_leso):
+        lines.append("    {")
+        for r in range(8):
+            vals = ", ".join(f"{leso_ae_grid[idx, r, c]:+.8f}" for c in range(8))
+            lines.append(f"        {{{vals}}},")
+        lines.append("    },")
     lines.append("};")
     lines.append("")
-    lines.append("static const double SLR_LESO_BE[8][2] = {")
-    for r in range(8):
-        vals = ", ".join(f"{leso_be[r, c]:+.8f}" for c in range(2))
-        lines.append(f"    {{{vals}}},")
+    lines.append(f"static const double SLR_LESO_BE_GRID[{n_leso}][8][2] = {{")
+    for idx in range(n_leso):
+        lines.append("    {")
+        for r in range(8):
+            vals = ", ".join(f"{leso_be_grid[idx, r, c]:+.8f}" for c in range(2))
+            lines.append(f"        {{{vals}}},")
+        lines.append("    },")
     lines.append("};")
     lines.append("")
-    lines.append("static const double SLR_LESO_L[8][6] = {")
-    for r in range(8):
-        vals = ", ".join(f"{leso_l[r, c]:+.8f}" for c in range(6))
-        lines.append(f"    {{{vals}}},")
+    lines.append(f"static const double SLR_LESO_L_GRID[{n_leso}][8][6] = {{")
+    for idx in range(n_leso):
+        lines.append("    {")
+        for r in range(8):
+            vals = ", ".join(f"{leso_l_grid[idx, r, c]:+.8f}" for c in range(6))
+            lines.append(f"        {{{vals}}},")
+        lines.append("    },")
     lines.append("};")
     lines.append("#endif /* SLR_USE_LESO_ONLY */")
     lines.append("")
@@ -495,7 +707,7 @@ def render_lqr_gains_header(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate C11 robot parameter & LQR headers from single source of truth.")
+    parser = argparse.ArgumentParser(description="Generate C++20/C11 robot parameter & LQR headers from single source of truth.")
     parser.add_argument("--check", action="store_true", help="Check whether generated headers are up-to-date without writing.")
     args = parser.parse_args()
 
@@ -503,12 +715,14 @@ def main() -> int:
     xml_hash = sha256_short(MJCF_XML)
     params = extract_robot_params()
     coeffs, k_rec, max_rho, max_fit_rel_err, rho_rec = compute_lqr_tables(params)
-    leso_ae, leso_be, leso_l, rho_obs = compute_leso_matrices(params)
+    coeffs10, max_rho10, max_fit_rel_err10 = compute_lqr10_tables(params)
+    leso_ae_grid, leso_be_grid, leso_l_grid, rho_obs_max = compute_leso_grid(params)
 
     robot_h_text = render_robot_params_header(params, json_hash, xml_hash)
     lqr_h_text = render_lqr_gains_header(
         coeffs, k_rec, max_rho, max_fit_rel_err, rho_rec,
-        leso_ae, leso_be, leso_l, rho_obs,
+        coeffs10, max_rho10, max_fit_rel_err10,
+        leso_ae_grid, leso_be_grid, leso_l_grid, rho_obs_max,
         json_hash, xml_hash,
     )
 
@@ -519,7 +733,7 @@ def main() -> int:
                 print(f"[STALE] {path} is out of date with export_data.json / slr_robot.xml")
                 ok = False
         if ok:
-            print("[OK] Generated C11 headers are strictly in sync with single source of truth.")
+            print("[OK] Generated headers are strictly in sync with single source of truth.")
             return 0
         print("Run: python software/slr_sim/generate_control_params.py")
         return 1
@@ -530,8 +744,10 @@ def main() -> int:
 
     print(f"[OK] Generated {ROBOT_PARAMS_H}")
     print(f"[OK] Generated {LQR_GAINS_H}")
-    print(f"     m_body={params['m_body']:.6f} kg, com_z={params['body_com_z']:+.6f} m, wheel_track={params['wheel_track']:.6f} m")
-    print(f"     LQR max_rho={max_rho:.6f}, cubic_rel_err={max_fit_rel_err:.3e}, rec_rho={rho_rec:.6f}, leso_rho={rho_obs:.6f}")
+    print(f"     m_body={params['m_body']:.6f} kg, com_z={params['body_com_z']:+.6f} m, wheel_track={params['wheel_track']:.6f} m, izz={params['izz_body']:.6f} kg*m^2")
+    print(f"     LQR6  max_rho={max_rho:.6f}, cubic_rel_err={max_fit_rel_err:.3e}, rec_rho={rho_rec:.6f}")
+    print(f"     LQR10 max_rho={max_rho10:.6f}, poly33_rel_err={max_fit_rel_err10:.3e}")
+    print(f"     LESO3 max_rho={rho_obs_max:.6f}")
     return 0
 
 

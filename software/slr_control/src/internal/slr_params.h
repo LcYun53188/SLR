@@ -52,8 +52,8 @@ static const double SLR_CLIMB_MOUNT_MAX_L0_M     = 0.197;
 static const double SLR_CLIMB_STAND_L0_M         = 0.135;
 static const double SLR_CLIMB_BLEND_TIME_S       = 0.30;
 static const double SLR_CLIMB_MOUNT_BLANK_S      = 0.25;
-static const double SLR_CLIMB_MOUNT_FN_LOW_N     = 24.0;
-static const double SLR_CLIMB_MOUNT_FN_BLOCK_N   = 32.0;
+static const double SLR_CLIMB_MOUNT_FN_LOW_N     = 27.0;
+static const double SLR_CLIMB_MOUNT_FN_BLOCK_N   = 35.0;
 static const double SLR_CLIMB_MOUNT_CONFIRM_S    = 0.100;
 
 /* Phase 4.6 recovery constants (short-leg tuck-under at L0 = 0.125 m) */
