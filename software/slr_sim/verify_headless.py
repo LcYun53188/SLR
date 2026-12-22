@@ -75,6 +75,9 @@ ALL_SCENARIOS = (
     "terrain_curb_60mm",
     "terrain_curb_90mm",
     "terrain_curb_90mm_skew",
+    "terrain_jump_onto_curb_asym",
+    "terrain_jump_off_curb",
+    "terrain_jump_late_clip",
     "fallen_limp_hold_r",
     "power_limit_cruise",
 )
@@ -236,7 +239,7 @@ def run_scenario(
             duration_s = 7.5
         elif scenario == "fallen_limp_hold_r":
             duration_s = 8.0
-        elif scenario in ("terrain_washboard", "terrain_steps"):
+        elif scenario in ("terrain_washboard", "terrain_steps", "terrain_jump_onto_curb_asym", "terrain_jump_off_curb", "terrain_jump_late_clip"):
             duration_s = 6.5
         elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm", "terrain_curb_90mm_skew"):
             duration_s = 9.0 if scenario == "terrain_curb_90mm_skew" else (
@@ -293,6 +296,22 @@ def run_scenario(
         data.qpos[4] = 0.0
         data.qpos[5] = 0.0
         data.qpos[6] = math.sin(0.5 * yaw_skew)
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_jump_onto_curb_asym":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.85
+        data.qpos[1] = -3.65  # Straddle +Y edge of 60mm curb (right wheel lands on curb, left on floor)
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_jump_off_curb":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 1.95
+        data.qpos[1] = -5.60  # Centered on top of 90mm curb (x=1.60..2.80)
+        data.qpos[2] += 0.090
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_jump_late_clip":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 1.02
+        data.qpos[1] = -4.20  # Approach 60mm curb riser at x=1.60 and jump intentionally late (wheels clip lip)
         mujoco.mj_forward(model, data)
     else:
         mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -592,6 +611,40 @@ def run_scenario(
             else:
                 climb_trig = 0
                 vx_ref = 0.0
+        elif scenario == "terrain_jump_onto_curb_asym":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            l0_ref = 0.175
+            if 0.3 <= t < 2.2:
+                vx_ref = 1.05
+            else:
+                vx_ref = 0.0
+            if 0.80 <= t < 1.12:
+                jump_trig = 1
+        elif scenario == "terrain_jump_off_curb":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            l0_ref = 0.175
+            if 0.4 <= t < 2.4:
+                vx_ref = 0.85
+            else:
+                vx_ref = 0.0
+            if 0.85 <= t < 1.15:
+                jump_trig = 1
+        elif scenario == "terrain_jump_late_clip":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            l0_ref = 0.175
+            if 0.3 <= t < 1.8:
+                vx_ref = 1.00
+            else:
+                vx_ref = 0.0
+            # Launch right at the 60mm curb riser (x ~= 1.55m) so wheels clip the lip
+            if 0.85 <= t < 1.15:
+                jump_trig = 1
         elif scenario == "power_limit_cruise":
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
@@ -1112,6 +1165,42 @@ def run_scenario(
             and fault_count == 0
             and final_x_m > 1.65
             and final_z_m > 0.18
+            and post_pitch_rms < 0.05
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_jump_onto_curb_asym":
+        post_mask = t_h >= 3.2
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and airborne_ticks >= 30
+            and final_x_m > 1.65
+            and post_pitch_rms < 0.05
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_jump_off_curb":
+        post_mask = t_h >= 3.2
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and airborne_ticks >= 30
+            and final_x_m > 2.85
+            and post_pitch_rms < 0.05
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_jump_late_clip":
+        post_mask = t_h >= 3.2
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
             and post_pitch_rms < 0.05
             and max_loop_overall < 1.50
         )
