@@ -70,11 +70,13 @@ ALL_SCENARIOS = (
     "terrain_slope",
     "terrain_slope_jump",
     "terrain_washboard",
+    "terrain_washboard_fast",
     "terrain_steps",
     "terrain_step_climb",
     "terrain_curb_60mm",
     "terrain_curb_90mm",
     "terrain_curb_90mm_skew",
+    "terrain_curb_120mm",
     "terrain_jump_onto_curb_asym",
     "terrain_jump_off_curb",
     "terrain_jump_late_clip",
@@ -235,14 +237,14 @@ def run_scenario(
     if duration_s is None:
         if scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal"):
             duration_s = 8.0
-        elif scenario in ("terrain_slope", "terrain_slope_jump"):
+        elif scenario in ("terrain_slope", "terrain_slope_jump", "terrain_washboard_fast"):
             duration_s = 7.5
         elif scenario == "fallen_limp_hold_r":
             duration_s = 8.0
         elif scenario in ("terrain_washboard", "terrain_steps", "terrain_jump_onto_curb_asym", "terrain_jump_off_curb", "terrain_jump_late_clip"):
             duration_s = 6.5
-        elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm", "terrain_curb_90mm_skew"):
-            duration_s = 9.0 if scenario == "terrain_curb_90mm_skew" else (
+        elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm", "terrain_curb_90mm_skew", "terrain_curb_120mm"):
+            duration_s = 9.0 if scenario in ("terrain_curb_90mm_skew", "terrain_curb_120mm") else (
                 8.5 if scenario in ("terrain_curb_60mm", "terrain_curb_90mm") else 8.0
             )
         elif scenario.startswith(("move_", "recovery_", "gimbal_", "follow_", "spin_", "bank_")):
@@ -267,10 +269,10 @@ def run_scenario(
         init_supine_pose(model, data, roll_rad=0.5 * math.pi - 0.08, settle_s=0.35)
     elif scenario == "recovery_tail_gimbal":
         init_tail_down_gimbal_pose(model, data, gimbal_yaw_rad=-1.21, gimbal_pitch_rad=0.26, settle_s=0.35)
-    elif scenario == "terrain_washboard":
+    elif scenario in ("terrain_washboard", "terrain_washboard_fast"):
         mujoco.mj_resetDataKeyframe(model, data, 0)
         data.qpos[0] = 0.0
-        data.qpos[1] = 2.20
+        data.qpos[1] = 2.40 if scenario == "terrain_washboard_fast" else 2.20
         mujoco.mj_forward(model, data)
     elif scenario in ("terrain_steps", "terrain_step_climb"):
         mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -296,6 +298,11 @@ def run_scenario(
         data.qpos[4] = 0.0
         data.qpos[5] = 0.0
         data.qpos[6] = math.sin(0.5 * yaw_skew)
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_curb_120mm":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.50
+        data.qpos[1] = -7.00
         mujoco.mj_forward(model, data)
     elif scenario == "terrain_jump_onto_curb_asym":
         mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -555,6 +562,18 @@ def run_scenario(
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
             g_world = 1
             vx_ref = 0.9 if 0.4 <= t < 5.6 else 0.0
+        elif scenario == "terrain_washboard_fast":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 1
+            if t < 3.8:
+                # Pass 1: high leg (0.200 m) at 1.35 m/s across symmetric + staggered washboard
+                l0_ref = 0.200
+                vx_ref = 1.35 if 0.3 <= t < 3.4 else 0.0
+            else:
+                # Pass 2: low leg (0.125 m) at -1.30 m/s back across staggered + symmetric washboard
+                l0_ref = 0.125
+                vx_ref = -1.30 if 4.1 <= t < 7.1 else 0.0
         elif scenario == "terrain_steps":
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
@@ -608,6 +627,18 @@ def run_scenario(
                 # Approach 90mm curb at +20 deg yaw skew with B + W and operator leg length 0.200 m
                 climb_trig = 1
                 vx_ref = 1.00
+            else:
+                climb_trig = 0
+                vx_ref = 0.0
+        elif scenario == "terrain_curb_120mm":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            l0_ref = 0.200
+            if 0.3 <= t < 3.0:
+                # Approach 120mm high curb at 1.25 m/s with B + W and high leg length
+                climb_trig = 1
+                vx_ref = 1.25
             else:
                 climb_trig = 0
                 vx_ref = 0.0
@@ -764,6 +795,7 @@ def run_scenario(
             and (scenario != "terrain_curb_60mm" or t >= 3.5)
             and (scenario != "terrain_curb_90mm" or t >= 3.5)
             and (scenario != "terrain_curb_90mm_skew" or t >= 4.5)
+            and (scenario != "terrain_curb_120mm" or t >= 4.5)
         )
         if check_fall:
             chassis_hit_floor = False
@@ -1104,6 +1136,16 @@ def run_scenario(
             and roll_rms < 0.08
             and max_loop_overall < 1.20
         )
+    elif scenario == "terrain_washboard_fast":
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and max_x_excursion_m > 3.20
+            and pitch_rms < 0.10
+            and roll_rms < 0.10
+            and max_loop_overall < 1.20
+        )
     elif scenario == "terrain_steps":
         init_z_m = float(base_z_hist[0])
         final_z_gain_m = float(np.mean(base_z_hist[max(0, n_valid - 500) : n_valid]) - init_z_m)
@@ -1165,6 +1207,20 @@ def run_scenario(
             and fault_count == 0
             and final_x_m > 1.65
             and final_z_m > 0.18
+            and post_pitch_rms < 0.05
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_curb_120mm":
+        post_mask = t_h >= 5.0
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and final_x_m > 1.68
+            and final_z_m > 0.21
             and post_pitch_rms < 0.05
             and max_loop_overall < 1.50
         )
