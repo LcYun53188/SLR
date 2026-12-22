@@ -138,6 +138,19 @@
       ],
       "group": "test",
       "problemMatcher": []
+    },
+    {
+      "label": "Sim: Visual Full Test Suite (3rd Mid UI)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\software\\slr_sim\\.venv\\Scripts\\python.exe",
+      "args": [
+        "${workspaceFolder}\\software\\slr_sim\\run_visual_test_suite.py"
+      ],
+      "dependsOn": [
+        "Sim: Build slr_control.dll (MSVC C++20)"
+      ],
+      "group": "test",
+      "problemMatcher": []
     }
   ]
 }

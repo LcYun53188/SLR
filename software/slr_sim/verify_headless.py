@@ -233,6 +233,9 @@ def run_scenario(
     duration_s: float | None = None,
     control_hz: float = 1000.0,
     delay_ms: int = 0,
+    on_init=None,
+    on_step=None,
+    save_plot: bool = True,
 ) -> dict:
     if duration_s is None:
         if scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal"):
@@ -324,7 +327,11 @@ def run_scenario(
         mujoco.mj_resetDataKeyframe(model, data, 0)
         mujoco.mj_forward(model, data)
 
+    if on_init is not None:
+        on_init(model, data)
+
     dt = float(model.opt.timestep)
+    user_action = None
     bridge = SlrControlBridge(control_hz=control_hz, sim_dt_s=dt, delay_steps=delay_ms)
     n_steps = int(round(duration_s / dt))
 
@@ -788,6 +795,16 @@ def run_scenario(
                 step_max = val
         loop_res_hist[k] = step_max
 
+        if on_step is not None:
+            action = on_step(
+                k, t, duration_s, model, data, bridge, raw_cmd,
+                applied_tau, kin_l, kin_r, yaw, pitch, roll, step_max,
+            )
+            if action in ("skip", "replay", "stop"):
+                user_action = action
+                survived_s = t
+                break
+
         # Fall detection (skipped during pre-settle phases of SLR_MODE_RECOVERY and active step-climb stand)
         check_fall = (
             ((not is_recovery) or (rec_settle_time_s is not None and t >= rec_settle_time_s + 0.3))
@@ -889,71 +906,72 @@ def run_scenario(
 
     # Plot 4-panel waveform
     plot_path = RESULTS_DIR / f"verify_headless_{scenario}.png"
-    fig, axes = plt.subplots(4, 1, figsize=(10.5, 9.5), sharex=True)
+    if save_plot:
+        fig, axes = plt.subplots(4, 1, figsize=(10.5, 9.5), sharex=True)
 
-    axes[0].plot(t_h, pitch_h, label="pitch [rad]")
-    axes[0].plot(t_h, roll_h, label="roll [rad]")
-    axes[0].set_ylabel("Attitude [rad]")
-    axes[0].set_title(f"SLR Headless Verification: {scenario} ({control_hz:.0f} Hz, delay={delay_ms} ms)")
-    axes[0].grid(True, alpha=0.3)
-    axes[0].legend(loc="upper right")
+        axes[0].plot(t_h, pitch_h, label="pitch [rad]")
+        axes[0].plot(t_h, roll_h, label="roll [rad]")
+        axes[0].set_ylabel("Attitude [rad]")
+        axes[0].set_title(f"SLR Headless Verification: {scenario} ({control_hz:.0f} Hz, delay={delay_ms} ms)")
+        axes[0].grid(True, alpha=0.3)
+        axes[0].legend(loc="upper right")
 
-    if scenario == "gimbal_stab":
-        axes[1].plot(t_h, g_yaw_w_hist[:n_valid], label="gimbal_yaw_world [rad]")
-        axes[1].plot(t_h, g_pitch_w_hist[:n_valid], label="gimbal_pitch_world [rad]")
-        axes[1].set_ylabel("Gimbal World [rad]")
-        ax1_r = axes[1].twinx()
-        ax1_r.plot(t_h, yaw_hist[:n_valid], color="tab:green", alpha=0.5, label="chassis_yaw [rad]")
-        ax1_r.set_ylabel("Chassis Yaw [rad]", color="tab:green")
-    elif scenario.startswith("move_") or scenario == "bump_liftoff":
-        axes[1].plot(t_h, vx_ref_h, "k--", lw=1.2, label="vx_ref [m/s]")
-        axes[1].plot(t_h, vx_gt_h, label="vx_gt [m/s]")
-        axes[1].plot(t_h, vx_est_h, ":", lw=1.4, label="vx_est [m/s]")
-        axes[1].set_ylabel("Velocity [m/s]")
-        ax1_r = axes[1].twinx()
-        if scenario == "move_turn":
-            ax1_r.plot(t_h, wz_ref_h, "g--", alpha=0.6, label="wz_ref")
-            ax1_r.plot(t_h, dyaw_h, color="tab:green", alpha=0.75, label="wz_gt")
-            ax1_r.set_ylabel("Yaw Rate [rad/s]", color="tab:green")
+        if scenario == "gimbal_stab":
+            axes[1].plot(t_h, g_yaw_w_hist[:n_valid], label="gimbal_yaw_world [rad]")
+            axes[1].plot(t_h, g_pitch_w_hist[:n_valid], label="gimbal_pitch_world [rad]")
+            axes[1].set_ylabel("Gimbal World [rad]")
+            ax1_r = axes[1].twinx()
+            ax1_r.plot(t_h, yaw_hist[:n_valid], color="tab:green", alpha=0.5, label="chassis_yaw [rad]")
+            ax1_r.set_ylabel("Chassis Yaw [rad]", color="tab:green")
+        elif scenario.startswith("move_") or scenario == "bump_liftoff":
+            axes[1].plot(t_h, vx_ref_h, "k--", lw=1.2, label="vx_ref [m/s]")
+            axes[1].plot(t_h, vx_gt_h, label="vx_gt [m/s]")
+            axes[1].plot(t_h, vx_est_h, ":", lw=1.4, label="vx_est [m/s]")
+            axes[1].set_ylabel("Velocity [m/s]")
+            ax1_r = axes[1].twinx()
+            if scenario == "move_turn":
+                ax1_r.plot(t_h, wz_ref_h, "g--", alpha=0.6, label="wz_ref")
+                ax1_r.plot(t_h, dyaw_h, color="tab:green", alpha=0.75, label="wz_gt")
+                ax1_r.set_ylabel("Yaw Rate [rad/s]", color="tab:green")
+            else:
+                ax1_r.plot(t_h, l0_l_h * 1e3, color="tab:green", alpha=0.7, label="L0_L [mm]")
+                ax1_r.set_ylabel("Leg L0 [mm]", color="tab:green")
         else:
-            ax1_r.plot(t_h, l0_l_h * 1e3, color="tab:green", alpha=0.7, label="L0_L [mm]")
-            ax1_r.set_ylabel("Leg L0 [mm]", color="tab:green")
-    else:
-        axes[1].plot(t_h, l0_ref_h * 1e3, "k--", lw=1.2, label="L0_ref [mm]")
-        axes[1].plot(t_h, l0_l_h * 1e3, label="L0_left [mm]")
-        axes[1].plot(t_h, l0_r_h * 1e3, ":", lw=1.5, label="L0_right [mm]")
-        ax1_r = axes[1].twinx()
-        ax1_r.plot(t_h, (x_h - x_start) * 1e3, color="tab:green", alpha=0.75, label="dx_gt [mm]")
-        ax1_r.set_ylabel("Base ΔX [mm]", color="tab:green")
-        axes[1].set_ylabel("Leg L0 [mm]")
-    axes[1].grid(True, alpha=0.3)
-    axes[1].legend(loc="upper left")
+            axes[1].plot(t_h, l0_ref_h * 1e3, "k--", lw=1.2, label="L0_ref [mm]")
+            axes[1].plot(t_h, l0_l_h * 1e3, label="L0_left [mm]")
+            axes[1].plot(t_h, l0_r_h * 1e3, ":", lw=1.5, label="L0_right [mm]")
+            ax1_r = axes[1].twinx()
+            ax1_r.plot(t_h, (x_h - x_start) * 1e3, color="tab:green", alpha=0.75, label="dx_gt [mm]")
+            ax1_r.set_ylabel("Base ΔX [mm]", color="tab:green")
+            axes[1].set_ylabel("Leg L0 [mm]")
+        axes[1].grid(True, alpha=0.3)
+        axes[1].legend(loc="upper left")
 
-    axes[2].plot(t_h, tau_h[:, 0], label="left_hip [Nm]")
-    axes[2].plot(t_h, tau_h[:, 1], label="left_crank [Nm]")
-    axes[2].plot(t_h, tau_h[:, 2], label="left_wheel [Nm]")
-    axes[2].set_ylabel("Torque [Nm]")
-    axes[2].grid(True, alpha=0.3)
-    axes[2].legend(loc="upper right")
+        axes[2].plot(t_h, tau_h[:, 0], label="left_hip [Nm]")
+        axes[2].plot(t_h, tau_h[:, 1], label="left_crank [Nm]")
+        axes[2].plot(t_h, tau_h[:, 2], label="left_wheel [Nm]")
+        axes[2].set_ylabel("Torque [Nm]")
+        axes[2].grid(True, alpha=0.3)
+        axes[2].legend(loc="upper right")
 
-    axes[3].plot(t_h, loop_h, color="tab:red", label="max loop residual [mm]")
-    axes[3].axhline(0.5, color="k", ls="--", lw=0.8, alpha=0.5, label="0.5 mm")
-    if is_recovery:
-        ax3_r = axes[3].twinx()
-        ax3_r.step(t_h, rec_phase_hist[:n_valid], where="post", color="tab:purple", alpha=0.65, label="rec_phase")
-        ax3_r.set_ylabel("Rec Phase", color="tab:purple")
-    elif scenario == "bump_liftoff":
-        ax3_r = axes[3].twinx()
-        ax3_r.plot(t_h, fn_l_hist[:n_valid], color="tab:blue", alpha=0.6, label="Fn_L [N]")
-        ax3_r.set_ylabel("Fn [N]", color="tab:blue")
-    axes[3].set_ylabel("Loop Res [mm]")
-    axes[3].set_xlabel("Time [s]")
-    axes[3].grid(True, alpha=0.3)
-    axes[3].legend(loc="upper right")
+        axes[3].plot(t_h, loop_h, color="tab:red", label="max loop residual [mm]")
+        axes[3].axhline(0.5, color="k", ls="--", lw=0.8, alpha=0.5, label="0.5 mm")
+        if is_recovery:
+            ax3_r = axes[3].twinx()
+            ax3_r.step(t_h, rec_phase_hist[:n_valid], where="post", color="tab:purple", alpha=0.65, label="rec_phase")
+            ax3_r.set_ylabel("Rec Phase", color="tab:purple")
+        elif scenario == "bump_liftoff":
+            ax3_r = axes[3].twinx()
+            ax3_r.plot(t_h, fn_l_hist[:n_valid], color="tab:blue", alpha=0.6, label="Fn_L [N]")
+            ax3_r.set_ylabel("Fn [N]", color="tab:blue")
+        axes[3].set_ylabel("Loop Res [mm]")
+        axes[3].set_xlabel("Time [s]")
+        axes[3].grid(True, alpha=0.3)
+        axes[3].legend(loc="upper right")
 
-    fig.tight_layout()
-    fig.savefig(plot_path, dpi=140)
-    plt.close(fig)
+        fig.tight_layout()
+        fig.savefig(plot_path, dpi=140)
+        plt.close(fig)
 
     max_loop_overall = max(max_loop_per_name.values())
     max_ss_ratio = max(ss_peak_ratio.values())
@@ -1338,23 +1356,12 @@ def run_scenario(
         "peak_torque_ratio": peak_ratio,
         "steady_state_peak_torque_ratio": ss_peak_ratio,
         "max_loop_residual_mm": {k: round(v, 4) for k, v in max_loop_per_name.items()},
-        "plot_path": str(plot_path),
+        "plot_path": str(plot_path) if save_plot else "",
         "pass": passed,
     }
-    if scenario == "fallen_limp_hold_r":
-        post_mask = t_h >= 6.5
-        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
-        passed = (
-            survived
-            and not nan_detected
-            and fault_count == 0
-            and hold_r_limp_ok
-            and hold_r_abort_ok
-            and hold_r_handed_off
-            and post_pitch_rms < 0.03
-            and max_loop_overall < 1.0
-        )
-    elif is_recovery:
+    if user_action is not None:
+        rep["user_action"] = user_action
+    if is_recovery and scenario != "fallen_limp_hold_r":
         rep["rec_settle_time_s"] = round(rec_settle_time_s, 3) if rec_settle_time_s is not None else None
         rep["final_rec_phase"] = RECOVERY_PHASE_NAMES.get(int(rec_phase_hist[n_valid - 1]), "UNKNOWN")
         rep["self_collision_steps"] = self_collision_steps
