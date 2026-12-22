@@ -59,7 +59,7 @@ R_REC_DIAG = np.array([1.74, 0.7], dtype=np.float64)
 # State: [x, dx, psi, dpsi, theta_l, dtheta_l, theta_r, dtheta_r, phi_b, dphi_b]
 # Input: [T_wl, T_wr, Tp_l, Tp_r]
 # Longitudinal weights are exactly 2x single-side Q_DIAG so symmetric subspace matches 6-state LQR
-Q10_DIAG = np.array([50.0, 16.0, 22.0, 1.2, 60.0, 2.0, 60.0, 2.0, 240.0, 8.0], dtype=np.float64)
+Q10_DIAG = np.array([50.0, 16.0, 55.0, 1.4, 60.0, 2.0, 60.0, 2.0, 240.0, 8.0], dtype=np.float64)
 R10_DIAG = np.array([4.0, 4.0, 0.8, 0.8], dtype=np.float64)
 
 

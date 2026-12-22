@@ -511,9 +511,16 @@ int slr_balance_step(
         double yaw_err = 0.0;
         double yaw_rate_ref = 0.0;
         if (allow_move && c_mode == SLR_CHASSIS_FOLLOW_GIMBAL) {
-            yaw_err = slr_clamp(follow_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
+            /* Wider follow clamp (0.90 rad) + gimbal yaw-rate feedforward for crisp chassis tracking;
+             * downstream balance-prioritized wheel allocation still protects longitudinal balance. */
+            const double follow_err_clamp = 0.90;
+            yaw_err = slr_clamp(follow_err, -follow_err_clamp, follow_err_clamp);
             state->yaw0_rad = slr_wrap_pi(yaw + yaw_err);
-            yaw_rate_ref = 0.0;
+            double g_wz_ff = (fabs(user_cmd->target_vy_mps) <= 0.05)
+                                 ? slr_clamp(user_cmd->target_gimbal_yaw_rate_radps,
+                                             -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS)
+                                 : 0.0;
+            yaw_rate_ref = (1.0 - yaw_relax_s) * g_wz_ff;
         } else {
             if (allow_move && fabs(state->yaw_rate_cmd_radps) > 1e-3) {
                 state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + state->yaw_rate_cmd_radps * state->dt_s);
