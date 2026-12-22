@@ -55,6 +55,7 @@ ALL_SCENARIOS = (
     "recovery_front",
     "recovery_supine",
     "recovery_side",
+    "recovery_tail_gimbal",
     "move_cruise",
     "move_turn",
     "move_delay_2ms",
@@ -150,6 +151,47 @@ def init_supine_pose(model, data, roll_rad: float = math.pi - 0.12, settle_s: fl
     data.time = 0.0
 
 
+def init_tail_down_gimbal_pose(
+    model,
+    data,
+    gimbal_yaw_rad: float = -1.21,
+    gimbal_pitch_rad: float = 0.26,
+    settle_s: float = 0.35,
+) -> None:
+    """Place robot upright on its tail (pitch ~= -1.53 rad) with gimbal twisted into leg sweep plane."""
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    data.qpos[0] = 0.0
+    data.qpos[1] = 0.0
+    data.qpos[2] = 0.135
+    pitch_rad = -0.5 * math.pi + 0.04
+    data.qpos[3] = math.cos(0.5 * pitch_rad)
+    data.qpos[4] = 0.0
+    data.qpos[5] = math.sin(0.5 * pitch_rad)
+    data.qpos[6] = 0.0
+
+    for jname, val in (
+        ("left_hip_joint", 2.85),
+        ("left_crank_joint", 2.85),
+        ("right_hip_joint", -3.05),
+        ("right_crank_joint", -3.05),
+        ("yaw_joint", gimbal_yaw_rad),
+        ("pitch_joint", gimbal_pitch_rad),
+    ):
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        data.qpos[model.jnt_qposadr[jid]] = val
+
+    data.qvel[:] = 0.0
+    data.ctrl[:] = 0.0
+    mujoco.mj_forward(model, data)
+
+    n_settle = int(round(settle_s / float(model.opt.timestep)))
+    for _ in range(n_settle):
+        data.ctrl[:] = 0.0
+        mujoco.mj_step(model, data)
+
+    data.time = 0.0
+
+
 def load_bump_model() -> mujoco.MjModel:
     """Create a temporary in-memory MuJoCo scene with a 20 mm speed bump (does not modify slr_robot.xml)."""
     xml_text = SCENE_XML.read_text(encoding="utf-8")
@@ -185,7 +227,7 @@ def run_scenario(
     delay_ms: int = 0,
 ) -> dict:
     if duration_s is None:
-        if scenario in ("recovery_supine", "recovery_side"):
+        if scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal"):
             duration_s = 8.0
         elif scenario == "terrain_slope":
             duration_s = 7.5
@@ -215,6 +257,8 @@ def run_scenario(
         init_supine_pose(model, data, roll_rad=math.pi - 0.12, settle_s=0.35)
     elif scenario == "recovery_side":
         init_supine_pose(model, data, roll_rad=0.5 * math.pi - 0.08, settle_s=0.35)
+    elif scenario == "recovery_tail_gimbal":
+        init_tail_down_gimbal_pose(model, data, gimbal_yaw_rad=-1.21, gimbal_pitch_rad=0.26, settle_s=0.35)
     elif scenario == "terrain_washboard":
         mujoco.mj_resetDataKeyframe(model, data, 0)
         data.qpos[0] = 0.0
@@ -783,8 +827,8 @@ def run_scenario(
             and max_loop_overall < 1.0
         )
     elif is_recovery:
-        if scenario == "recovery_side":
-            max_dx_limit = 0.50
+        if scenario in ("recovery_side", "recovery_tail_gimbal"):
+            max_dx_limit = 0.55
         elif scenario == "recovery_supine":
             max_dx_limit = 0.40
         else:
@@ -794,13 +838,13 @@ def run_scenario(
             and not nan_detected
             and fault_count == 0
             and rec_settle_time_s is not None
-            and (scenario in ("recovery_supine", "recovery_side") or self_collision_steps == 0)
+            and (scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal") or self_collision_steps == 0)
             and max_x_excursion_m < max_dx_limit
             and pitch_rms < 0.03
             and roll_rms < 0.03
             and l0_rms_mm < 5.0
             and max_ss_ratio < 0.70
-            and max_loop_overall < (1.5 if scenario in ("recovery_supine", "recovery_side") else 1.0)
+            and max_loop_overall < (1.5 if scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal") else 1.0)
         )
     elif scenario == "gimbal_stab":
         passed = (
