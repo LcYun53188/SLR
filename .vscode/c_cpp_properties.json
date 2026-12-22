@@ -1,0 +1,51 @@
+{
+  "version": 4,
+  "configurations": [
+    {
+      "name": "STM32H723 (ARM GCC C++20)",
+      "compilerPath": "arm-none-eabi-g++",
+      "compilerArgs": [
+        "-mcpu=cortex-m7",
+        "-mfpu=fpv5-d16",
+        "-mfloat-abi=hard",
+        "-mthumb",
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti"
+      ],
+      "cStandard": "c11",
+      "cppStandard": "c++20",
+      "intelliSenseMode": "gcc-arm",
+      "compileCommands": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/compile_commands.json",
+      "includePath": [
+        "${workspaceFolder}/software/slr_control/include",
+        "${workspaceFolder}/software/slr_control/src",
+        "${workspaceFolder}/software/slr_firmware/app/include",
+        "${workspaceFolder}/software/slr_firmware/Core/Inc",
+        "${workspaceFolder}/software/slr_firmware/Drivers/STM32H7xx_HAL_Driver/Inc",
+        "${workspaceFolder}/software/slr_firmware/Drivers/STM32H7xx_HAL_Driver/Inc/Legacy",
+        "${workspaceFolder}/software/slr_firmware/Drivers/CMSIS/Device/ST/STM32H7xx/Include",
+        "${workspaceFolder}/software/slr_firmware/Drivers/CMSIS/Include"
+      ],
+      "defines": [
+        "USE_HAL_DRIVER",
+        "STM32H723xx"
+      ]
+    },
+    {
+      "name": "Win32 Simulation (MSVC C++20)",
+      "cStandard": "c11",
+      "cppStandard": "c++20",
+      "intelliSenseMode": "windows-msvc-x64",
+      "includePath": [
+        "${workspaceFolder}/software/slr_control/include",
+        "${workspaceFolder}/software/slr_control/src",
+        "${workspaceFolder}/software/slr_firmware/app/include"
+      ],
+      "defines": [
+        "_WIN32",
+        "SLR_BUILD_DLL"
+      ]
+    }
+  ]
+}

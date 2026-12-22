@@ -1,0 +1,63 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "STM32 Debug (DAPLink / OpenOCD)",
+      "cwd": "${workspaceFolder}",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "device": "STM32H723VG",
+      "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
+      "configFiles": [
+        "${workspaceFolder}/software/slr_firmware/openocd/daplink_stm32h7.cfg"
+      ],
+      "runToEntryPoint": "main",
+      "showDevDebugOutput": "none",
+      "preLaunchTask": "STM32: Build (Debug)"
+    },
+    {
+      "name": "STM32 Debug (ST-Link / OpenOCD)",
+      "cwd": "${workspaceFolder}",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "device": "STM32H723VG",
+      "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
+      "configFiles": [
+        "${workspaceFolder}/software/slr_firmware/openocd/stlink_stm32h7.cfg"
+      ],
+      "runToEntryPoint": "main",
+      "showDevDebugOutput": "none",
+      "preLaunchTask": "STM32: Build (Debug)"
+    },
+    {
+      "name": "STM32 Debug (J-Link / JLinkGDBServer)",
+      "cwd": "${workspaceFolder}",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "jlink",
+      "interface": "swd",
+      "device": "STM32H723VG",
+      "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
+      "runToEntryPoint": "main",
+      "showDevDebugOutput": "none",
+      "preLaunchTask": "STM32: Build (Debug)"
+    },
+    {
+      "name": "STM32 Debug (J-Link / OpenOCD)",
+      "cwd": "${workspaceFolder}",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "device": "STM32H723VG",
+      "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
+      "configFiles": [
+        "${workspaceFolder}/software/slr_firmware/openocd/jlink_stm32h7.cfg"
+      ],
+      "runToEntryPoint": "main",
+      "showDevDebugOutput": "none",
+      "preLaunchTask": "STM32: Build (Debug)"
+    }
+  ]
+}

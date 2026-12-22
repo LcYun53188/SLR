@@ -1,0 +1,138 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "STM32: Configure (Debug)",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "stm32-debug",
+        "-S",
+        "${workspaceFolder}/software/slr_firmware"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "STM32: Build (Debug)",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "${workspaceFolder}/software/slr_firmware/build/stm32-debug",
+        "-j"
+      ],
+      "dependsOn": [
+        "STM32: Configure (Debug)"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "STM32: Configure (RelWithDebInfo)",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "stm32-relwithdebinfo",
+        "-S",
+        "${workspaceFolder}/software/slr_firmware"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "STM32: Build (RelWithDebInfo)",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "${workspaceFolder}/software/slr_firmware/build/stm32-relwithdebinfo",
+        "-j"
+      ],
+      "dependsOn": [
+        "STM32: Configure (RelWithDebInfo)"
+      ],
+      "group": "build",
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "STM32: Flash (DAPLink / OpenOCD)",
+      "type": "shell",
+      "command": "openocd",
+      "args": [
+        "-f",
+        "${workspaceFolder}/software/slr_firmware/openocd/daplink_stm32h7.cfg",
+        "-c",
+        "program software/slr_firmware/build/stm32-debug/slr_firmware.elf verify reset exit"
+      ],
+      "dependsOn": [
+        "STM32: Build (Debug)"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "STM32: Flash (ST-Link / OpenOCD)",
+      "type": "shell",
+      "command": "openocd",
+      "args": [
+        "-f",
+        "${workspaceFolder}/software/slr_firmware/openocd/stlink_stm32h7.cfg",
+        "-c",
+        "program software/slr_firmware/build/stm32-debug/slr_firmware.elf verify reset exit"
+      ],
+      "dependsOn": [
+        "STM32: Build (Debug)"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "STM32: Flash (J-Link / OpenOCD)",
+      "type": "shell",
+      "command": "openocd",
+      "args": [
+        "-f",
+        "${workspaceFolder}/software/slr_firmware/openocd/jlink_stm32h7.cfg",
+        "-c",
+        "program software/slr_firmware/build/stm32-debug/slr_firmware.elf verify reset exit"
+      ],
+      "dependsOn": [
+        "STM32: Build (Debug)"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Sim: Build slr_control.dll (MSVC C++20)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\software\\slr_control\\build_dll.bat",
+      "group": "build",
+      "problemMatcher": [
+        "$msCompile"
+      ]
+    },
+    {
+      "label": "Sim: Headless Verify (verify_headless.py)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\software\\slr_sim\\.venv\\Scripts\\python.exe",
+      "args": [
+        "${workspaceFolder}\\software\\slr_sim\\verify_headless.py"
+      ],
+      "dependsOn": [
+        "Sim: Build slr_control.dll (MSVC C++20)"
+      ],
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}

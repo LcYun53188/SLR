@@ -1,3 +1,16 @@
 {
-    "cmake.sourceDirectory": "E:/TUP/SLR/slr_control"
+  "cmake.sourceDirectory": "${workspaceFolder}/software/slr_firmware",
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": false,
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "C_Cpp.default.cppStandard": "c++20",
+  "C_Cpp.default.cStandard": "c11",
+  "cortex-debug.armToolchainPath": "",
+  "cortex-debug.openocdPath": "openocd",
+  "cortex-debug.JLinkGDBServerPath": "JLinkGDBServerCL",
+  "cortex-debug.gdbPath": "arm-none-eabi-gdb",
+  "files.associations": {
+    "*.h": "cpp",
+    "*.hpp": "cpp"
+  }
 }
