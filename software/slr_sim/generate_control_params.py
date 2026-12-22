@@ -459,7 +459,7 @@ def main() -> int:
         print("Run: python software/slr_sim/generate_control_params.py")
         return 1
 
-    INTERNAL_DIR.mkdir(parents=True, exist_ok=True)
+    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
     ROBOT_PARAMS_H.write_text(robot_h_text, encoding="utf-8")
     LQR_GAINS_H.write_text(lqr_h_text, encoding="utf-8")
 
