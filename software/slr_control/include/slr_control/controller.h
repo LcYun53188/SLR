@@ -105,6 +105,9 @@ typedef struct {
     double att_fault_time_s;
     double last_tp_hip_lqr_nm;
     double pos_authority;
+    double roll_int_n;
+    double x_kf_m;
+    double prev_x_enc_m;
     uint8_t gimbal_protect_latched;
 
     /* Modular sub-controller states */

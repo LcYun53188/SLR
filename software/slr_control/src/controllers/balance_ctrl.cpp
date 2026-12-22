@@ -92,23 +92,35 @@ int slr_balance_step(
         state->prev_tp_r_nm
     );
 
-    /* Reconstruct world-frame wheel displacement from encoders + FK + IMU pitch */
+    /* Reconstruct world-frame wheel displacement via KF velocity fusion + gentle encoder anchor
+     * (prevents wheel-slip encoder spikes from corrupting x_est during impacts or single-wheel hops) */
     double psi_wl = sensor->joint_pos[SLR_ACT_LEFT_WHEEL] + pitch +
                     sensor->joint_pos[SLR_ACT_LEFT_HIP] + kin_l.q_knee_rad;
     double psi_wr = sensor->joint_pos[SLR_ACT_RIGHT_WHEEL] + pitch +
                     sensor->joint_pos[SLR_ACT_RIGHT_HIP] + kin_r.q_knee_rad;
-    double x_est = SLR_WHEEL_RADIUS_M * 0.5 * (psi_wl + psi_wr);
+    double x_enc = SLR_WHEEL_RADIUS_M * 0.5 * (psi_wl + psi_wr);
     double dx_est = state->est.vx_est_mps;
 
     if (!state->stand_ref_latched) {
-        state->x0_m = x_est;
+        state->x_kf_m = x_enc;
+        state->prev_x_enc_m = x_enc;
+        state->x0_m = x_enc;
         state->yaw0_rad = yaw;
         state->l0_cmd_m = slr_clamp(0.5 * (kin_l.l0_m + kin_r.l0_m), 0.115, 0.200);
         state->theta_trim_rad = 0.024;
         state->vx_cmd_mps = 0.0;
         state->yaw_rate_cmd_radps = 0.0;
+        state->roll_int_n = 0.0;
         state->stand_ref_latched = 1u;
+    } else if (state->climb.phase != SLR_CLIMB_IDLE ||
+               (state->est.grounded_left && state->est.grounded_right && !state->est.slip_detected)) {
+        /* Bumpless incremental fusion: track encoder delta on clean contact (and climb), KF velocity on slip */
+        state->x_kf_m += (x_enc - state->prev_x_enc_m);
+    } else {
+        state->x_kf_m += dx_est * state->dt_s;
     }
+    state->prev_x_enc_m = x_enc;
+    double x_est = state->x_kf_m;
 
     /* Re-latch position/yaw cleanly on touchdown after airborne phase */
     if (state->was_airborne && !state->est.airborne) {
@@ -515,8 +527,27 @@ int slr_balance_step(
         state->leso.u_prev[0] = slr_clamp(t_wheel_lqr, -SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_WHEEL], SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_WHEEL]);
         state->leso.u_prev[1] = state->last_tp_hip_lqr_nm;
 
-        const double f_ff = SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * cos(pitch);
-        double df_roll = kp_roll * (roll_ref - roll) - kd_roll * droll - df_cent;
+        /* Gravity feedforward: body weight projected by cos(pitch), plus single-leg CoM weight
+         * compensation during stationary STAND to eliminate L0 static sag */
+        double f_leg_ff = 0.0;
+        if (!allow_move && !in_recovery && state->jump.phase == SLR_JUMP_IDLE && state->climb.phase == SLR_CLIMB_IDLE) {
+            f_leg_ff = 0.50 * SLR_GEN_LEG_MASS_KG * SLR_GRAVITY_MPS2 * cos(pitch);
+        }
+        const double f_ff = SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * cos(pitch) + f_leg_ff;
+
+        /* Conditional anti-windup roll integral: only integrate quasi-static roll bias on level ground,
+         * never accumulate transient step/curb impact roll errors */
+        if (state->est.grounded_left && state->est.grounded_right && !in_recovery &&
+            state->jump.phase == SLR_JUMP_IDLE && state->climb.phase == SLR_CLIMB_IDLE &&
+            fabs(roll_ref - roll) < 0.08 && fabs(droll) < 0.30 &&
+            fabs(kin_l.l0_m - kin_r.l0_m) < 0.015) {
+            state->roll_int_n = slr_clamp(
+                state->roll_int_n + 12.0 * (roll_ref - roll) * state->dt_s, -4.0, 4.0
+            );
+        } else {
+            state->roll_int_n *= 0.98;
+        }
+        double df_roll = kp_roll * (roll_ref - roll) - kd_roll * droll + state->roll_int_n - df_cent;
         if (state->jump.phase == SLR_JUMP_THRUST) {
             /* Common-mode vertical thrust with per-leg top-out cut + enhanced roll damping
              * so asymmetric step takeoffs do not impart a roll-flip torque */

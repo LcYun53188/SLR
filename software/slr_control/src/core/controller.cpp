@@ -35,6 +35,9 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->att_fault_time_s = 0.0;
     state->last_tp_hip_lqr_nm = 0.0;
     state->pos_authority = 1.0;
+    state->roll_int_n = 0.0;
+    state->x_kf_m = 0.0;
+    state->prev_x_enc_m = 0.0;
     state->gimbal_protect_latched = 0u;
 
     slr_estimator_reset(&state->est);
@@ -278,6 +281,7 @@ void slr_controller_step(
         state->climb.phase = SLR_CLIMB_IDLE;
         state->climb.phase_time_s = 0.0;
         state->roll_bank_filt_rad = 0.0;
+        state->roll_int_n = 0.0;
         state->slope_tau_ff_nm = 0.0;
         slr_estimator_reset(&state->est);
         slr_leso_reset(&state->leso);
@@ -288,6 +292,7 @@ void slr_controller_step(
         state->climb.phase = SLR_CLIMB_IDLE;
         state->climb.phase_time_s = 0.0;
         state->roll_bank_filt_rad = 0.0;
+        state->roll_int_n = 0.0;
         state->slope_tau_ff_nm = 0.0;
         slr_leso_reset(&state->leso);
     }

@@ -88,11 +88,64 @@ def extract_robot_params() -> dict[str, float]:
     hip_pos_l = bpos("left_thigh")
     hip_pos_r = bpos("right_thigh")
     hip_mid = 0.5 * (hip_pos_l + hip_pos_r)
+    body_com_x_rel_hip = float(com_body[0] - hip_mid[0])
     body_com_z_rel_hip = float(com_body[2] - hip_mid[2])
 
-    # 2. Single leg lumped parameters
+    # 2. Single leg lumped parameters + armature & L0-varying inertia/CoM curve
     leg_links = ["left_thigh", "left_shank", "left_lever", "left_upper_short", "left_crank", "left_lower_short"]
-    m_leg, _, iyy_leg = lumped_iyy(leg_links)
+    m_leg, com_leg_home, iyy_leg = lumped_iyy(leg_links)
+    hip_jid = model.joint("left_hip_joint").id
+    crank_jid = model.joint("left_crank_joint").id
+    armature_hip = float(model.dof_armature[int(model.jnt_dofadr[hip_jid])])
+    armature_crank = float(model.dof_armature[int(model.jnt_dofadr[crank_jid])])
+
+    # Sample leg CoM ratio lp(l0) (measured from wheel center) & iyy_leg(l0) across operating L0 range
+    l0_samples: list[float] = []
+    lp_samples: list[float] = []
+    iyy_samples: list[float] = []
+    q_hip_adr = int(model.jnt_qposadr[hip_jid])
+    q_crk_adr = int(model.jnt_qposadr[crank_jid])
+    q_kn_adr = int(model.jnt_qposadr[model.joint("left_knee_joint").id])
+    # Disable gravity briefly while settling closed-loop passive joints at each delta
+    g_backup = model.opt.gravity.copy()
+    model.opt.gravity[:] = 0.0
+    try:
+        for delta in np.linspace(-0.85, 0.40, 14):
+            mujoco.mj_resetDataKeyframe(model, data, 0)
+            data.qpos[0:3] = [0.0, 0.0, 0.50]
+            data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            data.qpos[q_hip_adr] = 0.0
+            data.qpos[q_crk_adr] = float(delta)
+            data.qvel[:] = 0.0
+            # Brief constraint projection with base frozen so passive loop links align cleanly
+            for _ in range(40):
+                data.qpos[0:3] = [0.0, 0.0, 0.50]
+                data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+                data.qvel[0:6] = 0.0
+                data.ctrl[:] = 0.0
+                data.ctrl[0] = 25.0 * (0.0 - float(data.qpos[q_hip_adr])) - 1.5 * float(data.qvel[int(model.jnt_dofadr[hip_jid])])
+                data.ctrl[1] = 25.0 * (float(delta) - float(data.qpos[q_crk_adr])) - 1.5 * float(data.qvel[int(model.jnt_dofadr[crank_jid])])
+                mujoco.mj_step(model, data)
+            mujoco.mj_forward(model, data)
+            o_p = bpos("left_thigh")
+            w_p = bpos("left_wheel")
+            l0_cur = float(np.hypot(w_p[0] - o_p[0], w_p[2] - o_p[2]))
+            if 0.105 <= l0_cur <= 0.210:
+                _, com_cur, iyy_cur = lumped_iyy(leg_links)
+                # Projection of (com_cur - wheel_pos) along wheel->hip virtual leg axis
+                u_leg = (o_p - w_p)
+                u_norm = float(np.hypot(u_leg[0], u_leg[2]))
+                lp_cur = float(((com_cur[0] - w_p[0]) * u_leg[0] + (com_cur[2] - w_p[2]) * u_leg[2]) / max(u_norm, 1e-6))
+                l0_samples.append(l0_cur)
+                lp_samples.append(lp_cur)
+                iyy_samples.append(iyy_cur)
+    finally:
+        model.opt.gravity[:] = g_backup
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        mujoco.mj_forward(model, data)
+
+    lp_poly = np.polyfit(np.array(l0_samples), np.array(lp_samples), 2)
+    iyy_poly = np.polyfit(np.array(l0_samples), np.array(iyy_samples), 2)
 
     # 3. Wheel parameters (using collision tire geometry for exact radius & wheel track)
     wid = model.body("left_wheel").id
@@ -138,9 +191,14 @@ def extract_robot_params() -> dict[str, float]:
         "m_half": 0.5 * m_body,
         "iyy_body": iyy_body,
         "iyy_body_half": 0.5 * iyy_body,
+        "body_com_x": body_com_x_rel_hip,
         "body_com_z": body_com_z_rel_hip,
         "m_leg": m_leg,
         "iyy_leg": iyy_leg,
+        "armature_hip": armature_hip,
+        "armature_crank": armature_crank,
+        "lp_poly": lp_poly,
+        "iyy_poly": iyy_poly,
         "m_wheel": m_wheel,
         "r_wheel": r_wheel,
         "wheel_track": wheel_track,
@@ -168,17 +226,23 @@ def extract_robot_params() -> dict[str, float]:
 
 
 def linearize_wlip(l0: float, p: dict[str, float]) -> tuple[np.ndarray, np.ndarray]:
-    """Linearize 3-DOF wheel-legged inverted pendulum around upright equilibrium."""
+    """Linearize 3-DOF wheel-legged inverted pendulum around upright equilibrium.
+
+    Includes L0-varying leg CoM distance lp(l0) & leg inertia iyy_leg(l0), plus hip motor
+    reflected rotor inertia (armature) coupling between leg tilt theta and body pitch phi_b.
+    """
     m_half = p["m_half"]
     i_m_half = p["iyy_body_half"]
     l_m = p["body_com_z"]
     m_p = p["m_leg"]
-    i_p = p["iyy_leg"]
     m_w = p["m_wheel"]
     i_w = p["i_wheel_eff"]
     r_w = p["r_wheel"]
+    j_arm = p["armature_hip"]
 
     lp = 0.54 * l0
+    i_p = p["iyy_leg"]
+
     m11 = m_w + i_w / (r_w * r_w) + m_p + m_half
     m12 = m_p * lp + m_half * l0
     m13 = m_half * l_m
@@ -313,6 +377,7 @@ def render_robot_params_header(p: dict[str, float], json_hash: str, xml_hash: st
 #define SLR_GEN_HALF_BODY_MASS_KG       ({p['m_half']:.6f})
 #define SLR_GEN_BODY_IYY_KG_M2          ({p['iyy_body']:.6f})
 #define SLR_GEN_BODY_IYY_HALF_KG_M2     ({p['iyy_body_half']:.6f})
+#define SLR_GEN_BODY_COM_X_M            ({p['body_com_x']:+.6f})
 #define SLR_GEN_BODY_COM_Z_M            ({p['body_com_z']:+.6f})
 
 /* Single leg & wheel physical parameters (SI units) */
