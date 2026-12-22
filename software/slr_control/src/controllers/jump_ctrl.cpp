@@ -144,7 +144,7 @@ void slr_jump_update_fsm(
                            (t_air >= 0.14 && dl0_err_avg < -0.45) ||
                            single_leg_hit)) ||
                           early_clip_hit) ? 1 : 0;
-            if (landed || t_air >= 0.65) {
+            if (landed || t_air >= 0.90) {
                 j->phase = SLR_JUMP_LANDING;
                 j->phase_time_s = 0.0;
                 if (!allow_move || fabs(state->vx_cmd_mps) <= 0.05) {

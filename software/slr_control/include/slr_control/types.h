@@ -108,6 +108,9 @@ typedef struct {
     double chassis_follow_offset_rad; /* Relative yaw offset for free-look gimbal (chassis does not follow) */
     uint8_t climb_trigger;            /* 1: Hold B to mount step, 0: release to retract & stand */
     double power_limit_w;             /* Chassis power limit [W]; <= 0 disables power limiting */
+    double target_vy_mps;             /* Lateral velocity [m/s] along gimbal +Y (left positive) */
+    double target_gimbal_yaw_rate_radps;   /* World-frame gimbal yaw rate feedforward [rad/s] */
+    double target_gimbal_pitch_rate_radps; /* World-frame gimbal pitch rate feedforward [rad/s] */
 } SlrUserCommand;
 
 /** Actuator torque commands output by slr_control (SI units). */

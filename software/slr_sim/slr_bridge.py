@@ -135,6 +135,9 @@ class SlrUserCommand(ctypes.Structure):
         ("chassis_follow_offset_rad", ctypes.c_double),
         ("climb_trigger", ctypes.c_uint8),
         ("power_limit_w", ctypes.c_double),
+        ("target_vy_mps", ctypes.c_double),
+        ("target_gimbal_yaw_rate_radps", ctypes.c_double),
+        ("target_gimbal_pitch_rate_radps", ctypes.c_double),
     ]
 
 

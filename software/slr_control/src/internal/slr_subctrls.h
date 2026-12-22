@@ -16,6 +16,7 @@ void slr_gimbal_hold(
 void slr_gimbal_control(
     const SlrSensorFrame* sensor,
     const SlrUserCommand* user_cmd,
+    uint8_t* protect_latched,
     double* out_tau_yaw,
     double* out_tau_pitch
 );

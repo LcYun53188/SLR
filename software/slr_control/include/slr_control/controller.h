@@ -104,6 +104,8 @@ typedef struct {
     uint32_t latched_fault_flags;
     double att_fault_time_s;
     double last_tp_hip_lqr_nm;
+    double pos_authority;
+    uint8_t gimbal_protect_latched;
 
     /* Modular sub-controller states */
     SlrEstimatorState est;

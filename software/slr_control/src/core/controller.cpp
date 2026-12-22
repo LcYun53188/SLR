@@ -34,6 +34,8 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->latched_fault_flags = SLR_FAULT_NONE;
     state->att_fault_time_s = 0.0;
     state->last_tp_hip_lqr_nm = 0.0;
+    state->pos_authority = 1.0;
+    state->gimbal_protect_latched = 0u;
 
     slr_estimator_reset(&state->est);
     slr_leso_reset(&state->leso);

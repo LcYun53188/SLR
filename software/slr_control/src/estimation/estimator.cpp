@@ -67,13 +67,16 @@ void slr_estimator_reset(SlrEstimatorState* est) {
 static void update_contact_state(
     double fn_filt_n,
     double az_world_mps2,
+    double l0_m,
+    double dl0_mps,
     uint8_t* grounded,
     uint16_t* off_cnt,
     uint16_t* on_cnt
 ) {
     if (*grounded) {
         *on_cnt = 0u;
-        if (fn_filt_n < SLR_EST_FN_OFF_N) {
+        /* Min-length gate (HNUST_Dust pattern): do not declare liftoff while sitting on bottom stop */
+        if (fn_filt_n < SLR_EST_FN_OFF_N && l0_m >= 0.114) {
             if (*off_cnt < 60000u) {
                 (*off_cnt)++;
             }
@@ -86,8 +89,9 @@ static void update_contact_state(
         }
     } else {
         *off_cnt = 0u;
-        /* Fast IMU-aided touchdown re-grounding on upward ground impact */
-        if (az_world_mps2 > 4.0 && fn_filt_n > 2.0) {
+        /* Composite fast touchdown: upward IMU impact OR leg compression-rate reversal (HNUST_Dust pattern) */
+        if ((az_world_mps2 > 4.0 && fn_filt_n > 2.0) ||
+            (dl0_mps < -0.35 && fn_filt_n > 3.0)) {
             *grounded = 1u;
             *on_cnt = 0u;
         } else if (fn_filt_n > SLR_EST_FN_ON_N) {
@@ -299,8 +303,14 @@ void slr_estimator_update(
         est->fn_right_n += alpha_fn * (fn_r_raw - est->fn_right_n);
     }
 
-    update_contact_state(est->fn_left_n, est->az_world_mps2, &est->grounded_left, &est->off_cnt_left, &est->on_cnt_left);
-    update_contact_state(est->fn_right_n, est->az_world_mps2, &est->grounded_right, &est->off_cnt_right, &est->on_cnt_right);
+    update_contact_state(
+        est->fn_left_n, est->az_world_mps2, kin_l->l0_m, kin_l->dl0_mps,
+        &est->grounded_left, &est->off_cnt_left, &est->on_cnt_left
+    );
+    update_contact_state(
+        est->fn_right_n, est->az_world_mps2, kin_r->l0_m, kin_r->dl0_mps,
+        &est->grounded_right, &est->off_cnt_right, &est->on_cnt_right
+    );
     est->airborne = (!est->grounded_left && !est->grounded_right) ? 1u : 0u;
 
     /*
