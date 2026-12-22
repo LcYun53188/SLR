@@ -501,13 +501,15 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             active_keys.append("Right")
         st.kb_active_summary = " + ".join(active_keys)
 
-        # Hold R to stand up from limp SAFE_STOP / DAMPING; releasing before upright returns to SAFE_STOP
+        # Hold R to stand up from limp SAFE_STOP / DAMPING; releasing before upright returns to SAFE_STOP.
+        # Allow wider roll margin (0.35 rad ~= 20 deg) so standing up with left/right wheels at
+        # different terrain heights (e.g. one wheel on a curb) still hands off cleanly to STAND.
         if self._r_holding_recovery:
             if (
                 st.active_mode == SLR_MODE_RECOVERY
                 and st.rec_phase == SLR_REC_LQR_SETTLE
-                and abs(st.pitch_rad) < 0.08
-                and abs(st.roll_rad) < 0.08
+                and abs(st.pitch_rad) < 0.14
+                and abs(st.roll_rad) < 0.35
             ):
                 self._r_settled_s += dt_ui
             else:

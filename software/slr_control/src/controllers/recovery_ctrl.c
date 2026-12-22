@@ -671,7 +671,7 @@ void slr_recovery_step(
 
         double theta_avg = 0.5 * (kin_l.phi0_rad + kin_r.phi0_rad) + pitch;
         if (rec->phase_time_s >= SLR_REC_BLEND_TIME_S &&
-            fabs(pitch) < 0.08 && fabs(theta_avg) < 0.12) {
+            fabs(pitch) < 0.12 && fabs(theta_avg) < 0.16) {
             rec->ready_ticks++;
         } else {
             rec->ready_ticks = 0u;
