@@ -23,6 +23,8 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->was_airborne = 0u;
     state->roll_bank_filt_rad = 0.0;
     state->slope_tau_ff_nm = 0.0;
+    state->est_chassis_power_w = SLR_PWR_STATIC_W;
+    state->power_scale = 1.0;
 
     slr_estimator_reset(&state->est);
     slr_leso_reset(&state->leso);
@@ -48,6 +50,8 @@ void slr_controller_get_telemetry(
     out_telem->vx_cmd_mps = state->vx_cmd_mps;
     out_telem->roll_bank_filt_rad = state->roll_bank_filt_rad;
     out_telem->slope_tau_ff_nm = state->slope_tau_ff_nm;
+    out_telem->est_chassis_power_w = state->est_chassis_power_w;
+    out_telem->power_scale = state->power_scale;
     out_telem->est = state->est;
 }
 
@@ -263,7 +267,7 @@ void slr_controller_step(
         state->mode = SLR_MODE_SAFE_STOP;
     }
 
-    /* Final mandatory hardware torque clamp + NaN guard */
+    /* Final mandatory hardware torque clamp + NaN guard + balance-prioritized power limiter */
     for (i = 0; i < SLR_ACT_COUNT; ++i) {
         if (!slr_is_finite(out_cmd->torque_nm[i])) {
             out_cmd->torque_nm[i] = 0.0;
@@ -273,5 +277,6 @@ void slr_controller_step(
             out_cmd->torque_nm[i] = slr_clamp(out_cmd->torque_nm[i], -lim, lim);
         }
     }
+    slr_power_limit_apply(state, sensor, eff_cmd.power_limit_w, out_cmd->torque_nm);
     out_cmd->active_mode = state->mode;
 }

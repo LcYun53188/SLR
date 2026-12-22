@@ -19,7 +19,7 @@ description: SLR 轮腿机器人项目工作区硬约束（Sim2Real 同构开发
 
 - **禁止为了“让仿真站住”而放宽物理参数**：严禁私自调大 `ctrlrange` 电机力矩上限（Hip/Crank `±7 N·m`、Wheel `±3 N·m`、Yaw `±0.8 N·m`、Pitch `±0.3 N·m`），严禁给地面或关节增加不合理的粘滞阻尼（`damping`）、转动惯量（`armature`）、摩擦系数（`friction`），严禁修改 `gravity` 或擅自软化/硬化闭链 `connect` 约束的 `solref`/`solimp`。
 - **单一数据源原则**：
-  - 严禁直接手工修改 `software/slr_description/mjcf/slr_robot.xml`、`software/slr_description/urdf/slr_robot.urdf` 以及自动生成的控制参数头 `software/slr_control/src/internal/slr_robot_params_gen.h` 与 `software/slr_control/src/internal/slr_lqr_gains_gen.h`。
+  - 严禁直接手工修改 `software/slr_description/mjcf/slr_robot.xml`、`software/slr_description/urdf/slr_robot.urdf` 以及自动生成的控制参数头 `software/slr_control/src/generated/slr_robot_params_gen.h` 与 `software/slr_control/src/generated/slr_lqr_gains_gen.h`。
   - 任何经核实的机械/惯量/几何/硬件参数变更，必须按统一链路执行：`export_data.json`（或 `build_urdf_and_mjcf.py`）→ `software/slr_description/scripts/build_urdf_and_mjcf.py` → `software/slr_sim/generate_control_params.py` 重新生成，并用 `generate_control_params.py --check` 确认 C 头文件与模型严格同步。
   - 控制策略调参（速度上限、恢复/跳跃目标等）保存在人工维护的 `software/slr_control/src/internal/slr_params.h`，与自动生成的物理参数严格解耦。
 

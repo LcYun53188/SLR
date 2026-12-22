@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#include "internal/slr_robot_params_gen.h"
+#include "generated/slr_robot_params_gen.h"
 
 /* Physical constants imported from auto-generated single source of truth */
 static const double SLR_WHEEL_RADIUS_M   = SLR_GEN_WHEEL_RADIUS_M;
@@ -41,8 +41,9 @@ static const double SLR_JUMP_LAND_DUR_S      = 0.30;
 static const double SLR_JUMP_THRUST_BOOST_N  = 45.0;
 static const double SLR_JUMP_COOLDOWN_S      = 0.40;
 
-/* Phase 6 step-climb constants (B key: hold to mount, auto-detect or release to tuck & stand) */
-static const double SLR_CLIMB_MOUNT_L0_M         = 0.202;
+/* Phase 6 step-climb constants (B key: hold to climb within [min, max] L0, release to cancel) */
+static const double SLR_CLIMB_MOUNT_MIN_L0_M     = 0.160;
+static const double SLR_CLIMB_MOUNT_MAX_L0_M     = 0.195;
 static const double SLR_CLIMB_STAND_L0_M         = 0.135;
 static const double SLR_CLIMB_BLEND_TIME_S       = 0.30;
 static const double SLR_CLIMB_MOUNT_BLANK_S      = 0.25;
@@ -70,5 +71,13 @@ static const double SLR_GIMBAL_PITCH_COM_X_M = SLR_GEN_GIMBAL_PITCH_COM_X_M;
 static const double SLR_GIMBAL_PITCH_COM_Z_M = SLR_GEN_GIMBAL_PITCH_COM_Z_M;
 static const double SLR_GIMBAL_PITCH_MIN_RAD = SLR_GEN_GIMBAL_PITCH_MIN_RAD + 0.04;
 static const double SLR_GIMBAL_PITCH_MAX_RAD = SLR_GEN_GIMBAL_PITCH_MAX_RAD - 0.04;
+
+/* Chassis 3-term motor power model parameters (SI units; calibrate on real hardware) */
+static const double SLR_PWR_K1_HIP_W_PER_NM2    = 0.25;   /* DM-J4310 copper loss coeff */
+static const double SLR_PWR_K1_WHEEL_W_PER_NM2  = 0.55;   /* DM-J3507 copper loss coeff */
+static const double SLR_PWR_K2_HIP_W_PER_RADS2  = 0.0020; /* DM-J4310 iron/friction coeff */
+static const double SLR_PWR_K2_WHEEL_W_PER_RADS2 = 0.0015;/* DM-J3507 iron/friction coeff */
+static const double SLR_PWR_STATIC_W            = 5.0;    /* Standby board/ESC power [W] */
+static const double SLR_PWR_JOINT_MIN_SCALE     = 0.25;   /* Minimum leg-support torque scale */
 
 #endif /* SLR_INTERNAL_PARAMS_H */

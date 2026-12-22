@@ -92,6 +92,8 @@ typedef struct {
     uint8_t was_airborne;
     double roll_bank_filt_rad;
     double slope_tau_ff_nm;
+    double est_chassis_power_w;
+    double power_scale;
 
     /* Modular sub-controller states */
     SlrEstimatorState est;
@@ -111,6 +113,8 @@ typedef struct {
     double vx_cmd_mps;
     double roll_bank_filt_rad;
     double slope_tau_ff_nm;
+    double est_chassis_power_w;
+    double power_scale;
     SlrEstimatorState est;
 } SlrControllerTelemetry;
 

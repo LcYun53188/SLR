@@ -1,5 +1,5 @@
 #define SLR_USE_LESO_ONLY
-#include "internal/slr_lqr_gains_gen.h"
+#include "generated/slr_lqr_gains_gen.h"
 #include "internal/slr_math.h"
 #include "internal/slr_subctrls.h"
 

@@ -5,9 +5,9 @@ Extracts exact mechanical, kinematic, actuator, and inertia parameters from:
   - software/slr_description/config/export_data.json
   - software/slr_description/mjcf/slr_robot.xml
 and solves the 1000 Hz discrete LQR gain schedule (cubic polynomial over L0 in [0.110, 0.205] m),
-generating two read-only internal C11 headers:
-  - software/slr_control/src/internal/slr_robot_params_gen.h
-  - software/slr_control/src/internal/slr_lqr_gains_gen.h
+generating two read-only generated C11 headers:
+  - software/slr_control/src/generated/slr_robot_params_gen.h
+  - software/slr_control/src/generated/slr_lqr_gains_gen.h
 
 Usage:
   python software/slr_sim/generate_control_params.py          # Generate / overwrite headers
@@ -27,9 +27,9 @@ import numpy as np
 SOFTWARE_DIR = Path(__file__).resolve().parent.parent
 DATA_JSON = SOFTWARE_DIR / "slr_description" / "config" / "export_data.json"
 MJCF_XML = SOFTWARE_DIR / "slr_description" / "mjcf" / "slr_robot.xml"
-INTERNAL_DIR = SOFTWARE_DIR / "slr_control" / "src" / "internal"
-ROBOT_PARAMS_H = INTERNAL_DIR / "slr_robot_params_gen.h"
-LQR_GAINS_H = INTERNAL_DIR / "slr_lqr_gains_gen.h"
+GENERATED_DIR = SOFTWARE_DIR / "slr_control" / "src" / "generated"
+ROBOT_PARAMS_H = GENERATED_DIR / "slr_robot_params_gen.h"
+LQR_GAINS_H = GENERATED_DIR / "slr_lqr_gains_gen.h"
 
 G = 9.81
 L0_MIN_M = 0.110

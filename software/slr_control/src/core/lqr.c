@@ -1,5 +1,5 @@
 #include "slr_control/lqr.h"
-#include "internal/slr_lqr_gains_gen.h"
+#include "generated/slr_lqr_gains_gen.h"
 
 #include <math.h>
 #include <stddef.h>

@@ -1,5 +1,5 @@
 #include "slr_control/kinematics.h"
-#include "internal/slr_robot_params_gen.h"
+#include "generated/slr_robot_params_gen.h"
 
 #include <math.h>
 #include <stddef.h>

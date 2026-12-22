@@ -74,7 +74,15 @@ void slr_climb_step(
     if (c->phase == SLR_CLIMB_MOUNT) {
         c->phase_time_s += state->dt_s;
         if (!eff_cmd->climb_trigger) {
-            enter_climb_retract(c, sensor, 0u);
+            /* Release B -> cancel climb immediately and return to normal balance */
+            c->phase = SLR_CLIMB_IDLE;
+            c->phase_time_s = 0.0;
+            c->tuck_done = 0u;
+            c->ready_ticks = 0u;
+            c->mount_confirm_ticks = 0u;
+            c->auto_triggered = 0u;
+            slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
+            return;
         } else {
             double yaw_chk = 0.0, pitch_chk = 0.0, roll_chk = 0.0;
             slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw_chk, &pitch_chk, &roll_chk);
@@ -90,8 +98,11 @@ void slr_climb_step(
                 return;
             }
 
+            double l0_mount_ref = slr_clamp(
+                eff_cmd->target_leg_length_m, SLR_CLIMB_MOUNT_MIN_L0_M, SLR_CLIMB_MOUNT_MAX_L0_M
+            );
             SlrUserCommand mount_cmd = *eff_cmd;
-            mount_cmd.target_leg_length_m = SLR_CLIMB_MOUNT_L0_M;
+            mount_cmd.target_leg_length_m = l0_mount_ref;
             if (!slr_balance_step(state, sensor, &mount_cmd, out_cmd, allow_mv, 0, 1)) {
                 /* Exceeded balance attitude guard during mount -> limp SAFE_STOP */
                 c->phase = SLR_CLIMB_IDLE;
@@ -131,17 +142,23 @@ void slr_climb_step(
 
                         /* Criterion A: belly supported on step -> wheels significantly unloaded */
                         int belly_supported = (fn_sum < SLR_CLIMB_MOUNT_FN_LOW_N &&
-                                               (l0_avg > 0.160 || state->est.airborne)) ? 1 : 0;
+                                               (l0_avg >= l0_mount_ref - 0.045 || state->est.airborne)) ? 1 : 0;
                         /* Criterion B: wheels blocked / slipping on vertical riser while pushing forward */
                         int wheel_blocked = (state->vx_cmd_mps > 0.15 &&
                                              fn_sum < SLR_CLIMB_MOUNT_FN_BLOCK_N &&
                                              (state->est.slip_detected || dx_est < 0.08) &&
                                              (fabs(theta_avg) > 0.22 || fabs(pitch_m) > 0.22)) ? 1 : 0;
 
-                        if (belly_supported || wheel_blocked) {
+                        /* Dual-wheel alignment gate: pause retract while skewed/tilted chassis squares up */
+                        double phi_split = fabs(kin_l.phi0_rad - kin_r.phi0_rad);
+                        int legs_aligned = ((phi_split < 0.25 && fabs(roll_m) < 0.25) || c->phase_time_s > 1.85) ? 1 : 0;
+
+                        if ((belly_supported || wheel_blocked) && legs_aligned) {
                             if (c->mount_confirm_ticks < 60000u) {
                                 c->mount_confirm_ticks++;
                             }
+                        } else if (!legs_aligned && (belly_supported || wheel_blocked)) {
+                            /* Pause without decrementing so brief transient splits never block retract */
                         } else if (c->mount_confirm_ticks > 2u) {
                             c->mount_confirm_ticks = (uint16_t)(c->mount_confirm_ticks - 2u);
                         } else {
@@ -164,6 +181,37 @@ void slr_climb_step(
 
     if (c->phase == SLR_CLIMB_RETRACT) {
         double yaw_r = 0.0, pitch_r = 0.0, roll_r = 0.0;
+        if (!eff_cmd->climb_trigger) {
+            /* Release B -> cancel retract immediately and hand back to normal balance */
+            SlrLegKinematics kin_cl, kin_cr;
+            slr_leg_fk(
+                sensor->joint_pos[SLR_ACT_LEFT_HIP],
+                sensor->joint_pos[SLR_ACT_LEFT_CRANK],
+                sensor->joint_vel[SLR_ACT_LEFT_HIP],
+                sensor->joint_vel[SLR_ACT_LEFT_CRANK],
+                &kin_cl
+            );
+            slr_leg_fk(
+                sensor->joint_pos[SLR_ACT_RIGHT_HIP],
+                sensor->joint_pos[SLR_ACT_RIGHT_CRANK],
+                sensor->joint_vel[SLR_ACT_RIGHT_HIP],
+                sensor->joint_vel[SLR_ACT_RIGHT_CRANK],
+                &kin_cr
+            );
+            if (kin_cl.valid && kin_cr.valid) {
+                state->l0_cmd_m = slr_clamp(0.5 * (kin_cl.l0_m + kin_cr.l0_m), 0.125, 0.195);
+            }
+            state->stand_ref_latched = 0u;
+            slr_estimator_reset(&state->est);
+            c->phase = SLR_CLIMB_IDLE;
+            c->phase_time_s = 0.0;
+            c->tuck_done = 0u;
+            c->ready_ticks = 0u;
+            c->mount_confirm_ticks = 0u;
+            c->auto_triggered = 0u;
+            slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
+            return;
+        }
         slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw_r, &pitch_r, &roll_r);
         c->phase_time_s += state->dt_s;
 
@@ -211,8 +259,12 @@ void slr_climb_step(
                     c->tuck_done = 1u;
                 }
 
-                double f0_l = 400.0 * (l0_tuck_m - kin_l.l0_m) - 22.0 * kin_l.dl0_mps;
-                double f0_r = 400.0 * (l0_tuck_m - kin_r.l0_m) - 22.0 * kin_r.dl0_mps;
+                double df_roll_rec = slr_clamp(
+                    100.0 * (0.0 - roll_r) - 10.0 * sensor->imu_gyro[0],
+                    -18.0, 18.0
+                );
+                double f0_l = 400.0 * (l0_tuck_m - kin_l.l0_m) - 22.0 * kin_l.dl0_mps + df_roll_rec;
+                double f0_r = 400.0 * (l0_tuck_m - kin_r.l0_m) - 22.0 * kin_r.dl0_mps - df_roll_rec;
                 double t_split = 20.0 * (kin_r.phi0_rad - kin_l.phi0_rad) +
                                  1.2 * (kin_r.dphi0_radps - kin_l.dphi0_radps);
                 double tp_l, tp_r;
@@ -279,6 +331,15 @@ void slr_climb_step(
         }
     } else if (c->phase == SLR_CLIMB_STAND) {
         double yaw_c = 0.0, pitch_c = 0.0, roll_c = 0.0;
+        if (!eff_cmd->climb_trigger) {
+            /* Release B -> release climb logic immediately and resume normal balance */
+            c->phase = SLR_CLIMB_IDLE;
+            c->phase_time_s = 0.0;
+            c->ready_ticks = 0u;
+            c->auto_triggered = 0u;
+            slr_balance_step(state, sensor, eff_cmd, out_cmd, allow_mv, 0, 0);
+            return;
+        }
         slr_quat_wxyz_to_euler_zyx(sensor->imu_quat, &yaw_c, &pitch_c, &roll_c);
         c->phase_time_s += state->dt_s;
 
@@ -301,6 +362,8 @@ void slr_climb_step(
 
             if (!slr_balance_step(state, sensor, &stand_cmd, out_cmd, stand_pull_in, 0, 1)) {
                 c->phase = SLR_CLIMB_IDLE;
+                c->phase_time_s = 0.0;
+                c->auto_latched = 1u;
             } else {
                 double blend_dur = c->auto_triggered ? 0.08 : SLR_CLIMB_BLEND_TIME_S;
                 if (c->phase_time_s < blend_dur) {

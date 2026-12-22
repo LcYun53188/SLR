@@ -25,7 +25,9 @@ void slr_jump_update_fsm(
     double l0_avg,
     double dl0_avg,
     double pitch,
+    double dpitch,
     double roll,
+    double droll,
     double yaw,
     double x_est,
     double dx_est,
@@ -46,7 +48,8 @@ void slr_jump_update_fsm(
 
     if (!in_recovery && j->phase == SLR_JUMP_IDLE && jump_edge &&
         j->cooldown_s <= 0.0 && !state->est.airborne &&
-        fabs(pitch) < 0.25 && fabs(roll) < 0.25) {
+        fabs(pitch) < 0.25 && fabs(roll) < 0.25 &&
+        fabs(dpitch) < 1.8 && fabs(droll) < 1.8) {
         j->phase = SLR_JUMP_CROUCH;
         j->phase_time_s = 0.0;
         j->pre_l0_m = state->l0_cmd_m;
@@ -76,20 +79,23 @@ void slr_jump_update_fsm(
             }
         } else if (j->phase == SLR_JUMP_AIRBORNE) {
             double t_air = j->phase_time_s;
+            /* On clear uphill slopes (> ~5 deg), keep slightly higher tuck floor for early-touchdown cushion */
+            double uphill_s = slr_clamp((state->slope_tau_ff_nm - 0.15) / 0.20, 0.0, 1.0);
+            double tuck_l0_eff = SLR_JUMP_AIR_TUCK_L0_M + 0.014 * uphill_s;
             if (t_air < SLR_JUMP_PREP_START_S) {
-                /* First half of flight: quintic smooth rapid tuck to 0.122 m for max clearance */
+                /* First half of flight: quintic smooth rapid tuck for clearance */
                 double u = t_air / SLR_JUMP_TUCK_DUR_S;
                 double s = slr_quintic_smooth(u);
                 double ds = slr_quintic_smooth_rate(u) / SLR_JUMP_TUCK_DUR_S;
-                state->l0_cmd_m = j->air_start_l0_m + (SLR_JUMP_AIR_TUCK_L0_M - j->air_start_l0_m) * s;
-                *out_dl0_air_ref = (SLR_JUMP_AIR_TUCK_L0_M - j->air_start_l0_m) * ds;
+                state->l0_cmd_m = j->air_start_l0_m + (tuck_l0_eff - j->air_start_l0_m) * s;
+                *out_dl0_air_ref = (tuck_l0_eff - j->air_start_l0_m) * ds;
             } else {
                 /* Second half of flight: quintic smooth pre-extend to 0.155 m for compliant touchdown */
                 double u = (t_air - SLR_JUMP_PREP_START_S) / SLR_JUMP_PREP_DUR_S;
                 double s = slr_quintic_smooth(u);
                 double ds = slr_quintic_smooth_rate(u) / SLR_JUMP_PREP_DUR_S;
-                state->l0_cmd_m = SLR_JUMP_AIR_TUCK_L0_M + (SLR_JUMP_AIR_PREP_L0_M - SLR_JUMP_AIR_TUCK_L0_M) * s;
-                *out_dl0_air_ref = (SLR_JUMP_AIR_PREP_L0_M - SLR_JUMP_AIR_TUCK_L0_M) * ds;
+                state->l0_cmd_m = tuck_l0_eff + (SLR_JUMP_AIR_PREP_L0_M - tuck_l0_eff) * s;
+                *out_dl0_air_ref = (SLR_JUMP_AIR_PREP_L0_M - tuck_l0_eff) * ds;
             }
             int landed = (t_air >= 0.08 &&
                           ((!state->est.airborne && (state->est.fn_left_n + state->est.fn_right_n) > 18.0) ||
@@ -109,7 +115,8 @@ void slr_jump_update_fsm(
             double land_tgt = slr_clamp(user_cmd->target_leg_length_m, 0.125, 0.200);
             double s = slr_quintic_smooth(j->phase_time_s / SLR_JUMP_LAND_DUR_S);
             state->l0_cmd_m = j->land_start_l0_m + (land_tgt - j->land_start_l0_m) * s;
-            if ((j->phase_time_s >= 0.28 && fabs(pitch) < 0.20) || j->phase_time_s >= 0.45) {
+            if ((j->phase_time_s >= 0.28 && fabs(pitch) < 0.16 && fabs(dl0_avg) < 0.15) ||
+                j->phase_time_s >= 0.45) {
                 j->phase = SLR_JUMP_IDLE;
                 j->phase_time_s = 0.0;
                 j->cooldown_s = SLR_JUMP_COOLDOWN_S;
@@ -158,7 +165,9 @@ void slr_jump_compute_airborne(
         if (j->phase_time_s < SLR_JUMP_PREP_START_S) {
             theta_air_ref = -slr_clamp(0.08 * v_to, -0.12, 0.12);
         } else {
-            theta_air_ref = -slr_clamp(0.14 * v_to, -0.22, 0.22);
+            double drop_extra = (j->phase_time_s > 0.22) ? slr_clamp(0.20 * (j->phase_time_s - 0.22), 0.0, 0.06) : 0.0;
+            double v_sgn = (v_to > 0.05) ? 1.0 : ((v_to < -0.05) ? -1.0 : 0.0);
+            theta_air_ref = -slr_clamp(0.14 * v_to + v_sgn * drop_extra, -0.26, 0.26);
         }
     }
     double tp_air = -12.0 * (theta_avg - theta_air_ref) - 0.8 * dtheta_avg

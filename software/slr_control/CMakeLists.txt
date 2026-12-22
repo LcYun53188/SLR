@@ -5,16 +5,17 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_library(slr_control STATIC
-    src/kinematics.c
-    src/lqr.c
-    src/leso.c
-    src/estimator.c
-    src/gimbal_ctrl.c
-    src/jump_ctrl.c
-    src/balance_ctrl.c
-    src/recovery_ctrl.c
-    src/climb_ctrl.c
-    src/controller.c
+    src/core/kinematics.c
+    src/core/lqr.c
+    src/core/controller.c
+    src/estimation/estimator.c
+    src/estimation/leso.c
+    src/controllers/gimbal_ctrl.c
+    src/controllers/jump_ctrl.c
+    src/controllers/balance_ctrl.c
+    src/controllers/recovery_ctrl.c
+    src/controllers/climb_ctrl.c
+    src/safety/power_limiter.c
 )
 
 target_include_directories(slr_control

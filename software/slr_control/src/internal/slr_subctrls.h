@@ -31,7 +31,9 @@ void slr_jump_update_fsm(
     double l0_avg,
     double dl0_avg,
     double pitch,
+    double dpitch,
     double roll,
+    double droll,
     double yaw,
     double x_est,
     double dx_est,
@@ -98,7 +100,7 @@ void slr_recovery_step(
     SlrControlCmd* out_cmd
 );
 
-/* Step-climb sub-controller (climb_ctrl.c) */
+/* Step-climb sub-controller (controllers/climb_ctrl.c) */
 void slr_climb_reset(SlrClimbState* climb);
 
 void slr_climb_step(
@@ -107,6 +109,14 @@ void slr_climb_step(
     const SlrUserCommand* eff_cmd,
     SlrControlCmd* out_cmd,
     int allow_mv
+);
+
+/* Chassis power limiter (safety/power_limiter.c) */
+void slr_power_limit_apply(
+    SlrControllerState* state,
+    const SlrSensorFrame* sensor,
+    double power_limit_w,
+    double torque_nm[SLR_ACT_COUNT]
 );
 
 #endif /* SLR_INTERNAL_SUBCTRLS_H */

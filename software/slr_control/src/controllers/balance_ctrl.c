@@ -155,6 +155,22 @@ int slr_balance_step(
     }
 
     double max_ax = spin_moving ? SLR_SPIN_MAX_AX_MPS2 : SLR_MAX_AX_MPS2;
+    if (allow_move && user_cmd->power_limit_w > 0.0) {
+        /*
+         * Physics-based cruise speed ceiling + predictive accel taper:
+         * P_cruise(v) ~= 7.5 + 13.5 * v^2 [W]. Reserve ~22% power headroom for inverted-pendulum balance.
+         */
+        double p_avail = 0.78 * user_cmd->power_limit_w - 7.5;
+        double v_pwr_max = (p_avail > 0.0) ? sqrt(p_avail / 13.5) : 0.0;
+        target_vx = slr_clamp(target_vx, -v_pwr_max, v_pwr_max);
+
+        double p_ratio = state->est_chassis_power_w / user_cmd->power_limit_w;
+        if (p_ratio > 0.65 && target_vx * state->vx_cmd_mps >= 0.0 &&
+            fabs(target_vx) > fabs(state->vx_cmd_mps)) {
+            double accel_scale = slr_clamp((0.92 - p_ratio) / 0.27, 0.15, 1.0);
+            max_ax *= accel_scale;
+        }
+    }
     double max_dvx = max_ax * state->dt_s;
     double max_dwz = SLR_MAX_YAW_ACC_RADPS2 * state->dt_s;
     double vx_cmd_prev = state->vx_cmd_mps;
@@ -167,7 +183,11 @@ int slr_balance_step(
     state->ax_cmd_filt_mps2 += alpha_ax * (ax_cmd_raw - state->ax_cmd_filt_mps2);
 
     /* Position reference evolution: pure velocity tracking when moving, latched parking when stopped */
-    int is_moving_vx = (allow_move && (spin_moving || fabs(state->vx_cmd_mps) > 0.02 || fabs(dx_est) > 0.06)) ? 1 : 0;
+    int slope_land_yield = (state->jump.phase == SLR_JUMP_LANDING &&
+                            state->jump.phase_time_s < 0.18 &&
+                            (fabs(state->slope_tau_ff_nm) > 0.10 || fabs(state->jump.takeoff_vx_mps) > 0.20)) ? 1 : 0;
+    int is_moving_vx = (allow_move && (spin_moving || slope_land_yield ||
+                        fabs(state->vx_cmd_mps) > 0.02 || fabs(dx_est) > 0.06)) ? 1 : 0;
     double x_err;
     if (is_moving_vx) {
         state->x0_m = x_est;
@@ -208,7 +228,7 @@ int slr_balance_step(
     double dl0_air_ref = 0.0;
     slr_jump_update_fsm(
         state, user_cmd, in_recovery, allow_move,
-        l0_avg, dl0_avg, pitch, roll, yaw, x_est, dx_est, jump_v_fwd,
+        l0_avg, dl0_avg, pitch, dpitch, roll, droll, yaw, x_est, dx_est, jump_v_fwd,
         &dl0_air_ref
     );
     /*
@@ -251,8 +271,17 @@ int slr_balance_step(
 
     const double roll_ref = slr_clamp(user_cmd->target_roll_rad + state->roll_bank_filt_rad + roll_ref_rec, -0.35, 0.35);
 
-    const double kp_l0 = (state->jump.phase == SLR_JUMP_LANDING) ? 260.0 : 550.0;
-    const double kd_l0 = (state->jump.phase == SLR_JUMP_LANDING) ? 46.0 : 32.0;
+    double kp_l0 = 550.0;
+    double kd_l0 = 32.0;
+    if (state->jump.phase == SLR_JUMP_LANDING) {
+        /* Keep crisp 260/46 on flat/step jumps (no bottom-out); soften further only on steep slopes */
+        double slope_s = slr_clamp((fabs(state->slope_tau_ff_nm) - 0.15) / 0.20, 0.0, 1.0);
+        double kp_start = 260.0 - 40.0 * slope_s;
+        double kd_start = 46.0 + 6.0 * slope_s;
+        double u_land = slr_clamp((state->jump.phase_time_s - 0.15) / 0.20, 0.0, 1.0);
+        kp_l0 = kp_start + u_land * (550.0 - kp_start);
+        kd_l0 = kd_start + u_land * (32.0 - kd_start);
+    }
     const double kp_roll = 180.0;
     const double kd_roll = 12.0;
 
@@ -268,14 +297,26 @@ int slr_balance_step(
         );
     }
 
+    /* Smoothly detect skewed single-side curb contact during CLIMB_MOUNT for compliant yaw self-alignment */
+    double climb_split_abs = fabs(kin_l.phi0_rad - kin_r.phi0_rad);
+    double wheel_vel_diff = fabs(sensor->joint_vel[SLR_ACT_LEFT_WHEEL] - sensor->joint_vel[SLR_ACT_RIGHT_WHEEL]);
+    double s_align_phi = slr_clamp((climb_split_abs - 0.03) / 0.06, 0.0, 1.0);
+    double s_align_w = (state->vx_cmd_mps > 0.30 && dx_est < 0.50 * state->vx_cmd_mps)
+                           ? slr_clamp((wheel_vel_diff - 2.0) / 4.0, 0.0, 1.0)
+                           : 0.0;
+    double climb_align_s = (state->climb.phase == SLR_CLIMB_MOUNT)
+                               ? ((s_align_phi > s_align_w) ? s_align_phi : s_align_w)
+                               : 0.0;
+
     /* Anti-split coordination between left and right virtual leg angles (clamped to preserve LQR balance) */
     const double kp_split = 25.0;
     const double kd_split = 1.5;
+    double split_lim = 2.5 - 1.0 * climb_align_s;
     double t_split = slr_clamp(
         kp_split * (kin_r.phi0_rad - kin_l.phi0_rad) +
         kd_split * (kin_r.dphi0_radps - kin_l.dphi0_radps),
-        -2.5,
-        2.5
+        -split_lim,
+        split_lim
     );
 
     double f0_l, f0_r, tp_l, tp_r;
@@ -286,6 +327,8 @@ int slr_balance_step(
                         state->jump.phase != SLR_JUMP_THRUST)) ? 1 : 0;
     if (in_air_ctrl) {
         slr_leso_decay(&state->leso);
+        /* Retain ~70% of pre-takeoff slope feedforward across brief airborne flight */
+        state->slope_tau_ff_nm *= 0.9985;
         slr_jump_compute_airborne(
             state, sensor, &kin_l, &kin_r,
             l0_ref, dl0_air_ref, theta_avg, dtheta_avg,
@@ -319,28 +362,33 @@ int slr_balance_step(
 
         /* Hardware-only slope gravity feedforward / anti-rollback observer */
         double theta_slope_ff = 0.0;
-        if (!in_recovery && state->jump.phase == SLR_JUMP_IDLE && c_mode != SLR_CHASSIS_SPIN) {
-            int quasi_steady = (fabs(target_vx - state->vx_cmd_mps) < 0.05 &&
-                                fabs(state->est.ax_horiz_mps2) < 0.50) ? 1 : 0;
-            double d_tau = 0.0;
-            if (quasi_steady) {
-                if (fabs(state->vx_cmd_mps) > 0.02) {
-                    d_tau = 0.45 * slr_clamp(state->vx_cmd_mps - dx_est, -0.50, 0.50);
-                } else if (fabs(dx_est) < 0.25) {
-                    d_tau = -2.00 * slr_clamp(x_err, -0.15, 0.15) - 1.05 * slr_clamp(dx_est, -0.25, 0.25);
+        if (!in_recovery && c_mode != SLR_CHASSIS_SPIN) {
+            if (state->jump.phase == SLR_JUMP_IDLE) {
+                int quasi_steady = (fabs(target_vx - state->vx_cmd_mps) < 0.05 &&
+                                    fabs(state->est.ax_horiz_mps2) < 0.50) ? 1 : 0;
+                double d_tau = 0.0;
+                if (quasi_steady) {
+                    if (fabs(state->vx_cmd_mps) > 0.02) {
+                        d_tau = 0.45 * slr_clamp(state->vx_cmd_mps - dx_est, -0.50, 0.50);
+                    } else if (fabs(dx_est) < 0.25) {
+                        d_tau = -2.00 * slr_clamp(x_err, -0.15, 0.15) - 1.05 * slr_clamp(dx_est, -0.25, 0.25);
+                    }
                 }
+                state->slope_tau_ff_nm = slr_clamp(
+                    state->slope_tau_ff_nm + d_tau * state->dt_s,
+                    -SLR_SLOPE_TAU_MAX_NM,
+                    SLR_SLOPE_TAU_MAX_NM
+                );
             }
-            state->slope_tau_ff_nm = slr_clamp(
-                state->slope_tau_ff_nm + d_tau * state->dt_s,
-                -SLR_SLOPE_TAU_MAX_NM,
-                SLR_SLOPE_TAU_MAX_NM
-            );
-            theta_slope_ff = slr_clamp(
-                state->slope_tau_ff_nm /
-                (SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * (l0_avg > 0.12 ? l0_avg : 0.12)),
-                -0.18,
-                0.18
-            );
+            /* On real slopes (|slope_tau| > 0.15 Nm), hold frozen slope compensation across jump phases */
+            if (state->jump.phase == SLR_JUMP_IDLE || fabs(state->slope_tau_ff_nm) > 0.15) {
+                theta_slope_ff = slr_clamp(
+                    state->slope_tau_ff_nm /
+                    (SLR_HALF_BODY_MASS * SLR_GRAVITY_MPS2 * (l0_avg > 0.12 ? l0_avg : 0.12)),
+                    -0.18,
+                    0.18
+                );
+            }
         } else {
             state->slope_tau_ff_nm *= 0.995;
         }
@@ -404,9 +452,10 @@ int slr_balance_step(
             t_wheel_lqr += 0.010 * (state->vx_cmd_mps / SLR_WHEEL_RADIUS_M);
         }
         if (state->jump.phase == SLR_JUMP_THRUST) {
-            /* Forward push assist + takeoff pitch-rate momentum damping */
-            t_wheel_lqr += slr_clamp(0.55 * jump_v_fwd, -0.70, 0.70);
-            tp_hip_lqr += 1.5 * dpitch;
+            /* Forward push assist (attenuated if slipping on slope) + takeoff pitch-rate momentum damping */
+            double push_scale = state->est.slip_detected ? 0.50 : 1.0;
+            t_wheel_lqr += push_scale * slr_clamp(0.55 * jump_v_fwd, -0.70, 0.70);
+            tp_hip_lqr += (state->est.slip_detected ? 2.0 : 1.5) * dpitch;
         } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
                    state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Keep wheels pressing into curb riser while shoving belly onto platform */
@@ -462,6 +511,16 @@ int slr_balance_step(
                     f0_r += 600.0 * s_asym * (0.118 - kin_r.l0_m);
                 }
             }
+
+            /* Bottom-out nonlinear cushion during high-energy slope landings */
+            if (state->jump.phase == SLR_JUMP_LANDING) {
+                if (kin_l.l0_m < 0.120) {
+                    f0_l += 800.0 * (0.120 - kin_l.l0_m);
+                }
+                if (kin_r.l0_m < 0.120) {
+                    f0_r += 800.0 * (0.120 - kin_r.l0_m);
+                }
+            }
         }
 
         tp_l = tp_hip_lqr + t_split;
@@ -484,12 +543,16 @@ int slr_balance_step(
             }
         }
 
-        /* Yaw tracking via differential wheel torque */
+        /* Yaw tracking via differential wheel torque (smoothly relaxed during skewed curb alignment) */
         double t_yaw = 0.0;
+        if (climb_align_s > 0.01) {
+            /* Smoothly shed yaw stiffness so the free wheel naturally rolls flush against the curb riser */
+            state->yaw0_rad = slr_wrap_pi(state->yaw0_rad + climb_align_s * slr_wrap_pi(yaw - state->yaw0_rad));
+        }
         if (allow_move && c_mode == SLR_CHASSIS_FOLLOW_GIMBAL) {
             double yaw_err = slr_clamp(follow_err, -SLR_MOVE_YAW_ERR_CLAMP, SLR_MOVE_YAW_ERR_CLAMP);
             state->yaw0_rad = slr_wrap_pi(yaw + yaw_err);
-            const double kp_yaw_follow = 2.0;
+            const double kp_yaw_follow = 2.0 * (1.0 - climb_align_s);
             const double kd_yaw_follow = 0.30;
             t_yaw = kp_yaw_follow * yaw_err - kd_yaw_follow * dyaw;
         } else {
@@ -502,7 +565,7 @@ int slr_balance_step(
                 state->yaw0_rad = slr_wrap_pi(yaw + yaw_err_clamped);
                 yaw_err = yaw_err_clamped;
             }
-            const double kp_yaw = 1.6;
+            const double kp_yaw = 1.6 * (1.0 - climb_align_s);
             const double kd_yaw = 0.28;
             t_yaw = kp_yaw * yaw_err + kd_yaw * (state->yaw_rate_cmd_radps - dyaw);
         }
