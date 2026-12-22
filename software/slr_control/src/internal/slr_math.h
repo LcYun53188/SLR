@@ -1,13 +1,13 @@
 #ifndef SLR_INTERNAL_MATH_H
 #define SLR_INTERNAL_MATH_H
 
-#include <math.h>
+#include <cmath>
 
-static const double SLR_PI     = 3.14159265358979323846;
-static const double SLR_TWO_PI = 6.28318530717958647692;
+inline constexpr double SLR_PI     = 3.14159265358979323846;
+inline constexpr double SLR_TWO_PI = 6.28318530717958647692;
 
 static inline int slr_is_finite(double x) {
-    return isfinite(x) ? 1 : 0;
+    return std::isfinite(x) ? 1 : 0;
 }
 
 static inline double slr_clamp(double x, double lo, double hi) {
@@ -37,7 +37,7 @@ static inline void slr_compute_body_r3_row(
     double qx = quat[1];
     double qy = quat[2];
     double qz = quat[3];
-    double qn = sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    double qn = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
     if (qn > 1e-9) {
         double inv_qn = 1.0 / qn;
         qw *= inv_qn;
