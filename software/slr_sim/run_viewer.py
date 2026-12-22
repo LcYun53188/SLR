@@ -265,6 +265,7 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                     target_mode = panel_state.target_mode
                     chassis_mode = panel_state.chassis_mode
                     target_vx = panel_state.target_vx_mps
+                    target_vy = panel_state.target_vy_mps
                     target_wz = (
                         panel_state.spin_rate_radps
                         if chassis_mode == SLR_CHASSIS_SPIN
@@ -274,6 +275,8 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                     target_roll = panel_state.target_roll_rad
                     target_gyaw = panel_state.target_gimbal_yaw_rad
                     target_gpitch = panel_state.target_gimbal_pitch_rad
+                    target_gyaw_rate = panel_state.target_gimbal_yaw_rate_radps
+                    target_gpitch_rate = panel_state.target_gimbal_pitch_rate_radps
                     follow_offset = panel_state.chassis_follow_offset_rad
                     gimbal_world_frame = panel_state.gimbal_world_frame
                     jump_trigger = panel_state.jump_trigger
@@ -363,11 +366,14 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                 ucmd = SlrUserCommand()
                 ucmd.target_mode = target_mode
                 ucmd.target_vx_mps = target_vx
+                ucmd.target_vy_mps = target_vy
                 ucmd.target_yaw_rate_radps = target_wz
                 ucmd.target_leg_length_m = cur_l0
                 ucmd.target_roll_rad = target_roll
                 ucmd.target_gimbal_yaw_rad = target_gyaw
                 ucmd.target_gimbal_pitch_rad = target_gpitch
+                ucmd.target_gimbal_yaw_rate_radps = target_gyaw_rate
+                ucmd.target_gimbal_pitch_rate_radps = target_gpitch_rate
                 ucmd.gimbal_world_frame = 1 if gimbal_world_frame else 0
                 ucmd.chassis_mode = chassis_mode
                 ucmd.jump_trigger = 1 if jump_trigger else 0

@@ -89,12 +89,15 @@ class SlrPanelState:
     target_mode: int = SLR_MODE_STAND
     chassis_mode: int = SLR_CHASSIS_FOLLOW_GIMBAL
     target_vx_mps: float = 0.0
+    target_vy_mps: float = 0.0
     target_yaw_rate_radps: float = 0.0
     spin_rate_radps: float = 3.50
     target_l0_m: float = 0.175
     target_roll_rad: float = 0.0
     target_gimbal_yaw_rad: float = 0.0
     target_gimbal_pitch_rad: float = 0.0
+    target_gimbal_yaw_rate_radps: float = 0.0
+    target_gimbal_pitch_rate_radps: float = 0.0
     chassis_follow_offset_rad: float = 0.0
     gimbal_world_frame: bool = True
     jump_trigger: bool = False
@@ -167,6 +170,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
         self._state = panel_state
         self._last_kb_time = time.perf_counter()
         self._kb_was_driving_vx = False
+        self._kb_was_driving_vy = False
         # Chord-release asynchrony filter states for opposing arrow pairs (Up/Down, Left/Right)
         self._pitch_chord_latched = False
         self._pitch_both_up_s = 0.0
@@ -544,9 +548,14 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             if self._kb_was_driving_vx:
                 st.target_vx_mps = 0.0
                 self._kb_was_driving_vx = False
+            if self._kb_was_driving_vy:
+                st.target_vy_mps = 0.0
+                self._kb_was_driving_vy = False
+            st.target_gimbal_yaw_rate_radps = 0.0
+            st.target_gimbal_pitch_rate_radps = 0.0
             return
 
-        # C: Toggle Spin (supports moving spin with W/S, gimbal world heading unchanged)
+        # C: Toggle Spin (supports omnidirectional moving spin with W/S/A/D, gimbal world heading unchanged)
         if c_pressed:
             st.demo_cycle = False
             if st.chassis_mode == SLR_CHASSIS_SPIN:
@@ -557,7 +566,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 if st.target_mode == SLR_MODE_STAND:
                     st.target_mode = SLR_MODE_MOVE
 
-        # W / S: Forward / Backward velocity along gimbal/driving heading
+        # W / S: Forward / Backward velocity along gimbal +X / -X
         if w or s:
             st.demo_cycle = False
             if st.target_mode == SLR_MODE_STAND:
@@ -569,14 +578,17 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             st.target_vx_mps = 0.0
             self._kb_was_driving_vx = False
 
-        # A / D: Turn gimbal first in world frame (+Z left / -Z right); chassis follows gimbal
+        # A / D: Left (+Y) / Right (-Y) strafing in gimbal horizontal frame (RM open-source WASD convention)
         if a or d:
             st.demo_cycle = False
-            st.gimbal_world_frame = True
             if st.target_mode == SLR_MODE_STAND:
                 st.target_mode = SLR_MODE_MOVE
-            turn_dir = (1.0 if a else 0.0) - (1.0 if d else 0.0)
-            st.target_gimbal_yaw_rad = _wrap_pi(st.target_gimbal_yaw_rad + turn_dir * st.kb_yaw_rate_radps * dt_ui)
+            vy_dir = (1.0 if a else 0.0) - (1.0 if d else 0.0)
+            st.target_vy_mps = vy_dir * st.kb_vx_mps
+            self._kb_was_driving_vy = True
+        elif self._kb_was_driving_vy:
+            st.target_vy_mps = 0.0
+            self._kb_was_driving_vy = False
 
         # Shift / Ctrl: Increase / Decrease leg length L0 (holds on release)
         if shift or ctrl:
@@ -593,7 +605,8 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             roll_dir = (1.0 if e else 0.0) - (1.0 if q else 0.0)
             st.target_roll_rad = _clamp(st.target_roll_rad + roll_dir * st.kb_roll_rate_radps * dt_ui, -0.15, 0.15)
 
-        # Arrow Up / Down: Gimbal Pitch control + simultaneous chord recenter + release asynchrony filter
+        # Arrow Up / Down: Gimbal Pitch control + rate feedforward + chord recenter
+        st.target_gimbal_pitch_rate_radps = 0.0
         if up and down:
             st.demo_cycle = False
             st.gimbal_world_frame = True
@@ -613,11 +626,13 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             st.gimbal_world_frame = True
             # conventions.md: pitch negative = barrel UP, pitch positive = barrel DOWN
             pitch_dir = (1.0 if down else 0.0) - (1.0 if up else 0.0)
+            st.target_gimbal_pitch_rate_radps = pitch_dir * st.kb_gpitch_rate_radps
             st.target_gimbal_pitch_rad = _clamp(
                 st.target_gimbal_pitch_rad + pitch_dir * st.kb_gpitch_rate_radps * dt_ui, -0.50, 0.20
             )
 
-        # Arrow Left / Right: Free-look Gimbal Yaw (chassis does NOT follow) + chord recenter + release filter
+        # Arrow Left / Right: Turn Gimbal Yaw (+Z left / -Z right) + rate feedforward; chassis follows gimbal
+        st.target_gimbal_yaw_rate_radps = 0.0
         if left and right:
             st.demo_cycle = False
             st.gimbal_world_frame = True
@@ -636,9 +651,11 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
         elif left or right:
             st.demo_cycle = False
             st.gimbal_world_frame = True
-            yaw_delta = ((1.0 if left else 0.0) - (1.0 if right else 0.0)) * st.kb_yaw_rate_radps * dt_ui
-            st.target_gimbal_yaw_rad = _wrap_pi(st.target_gimbal_yaw_rad + yaw_delta)
-            st.chassis_follow_offset_rad = _wrap_pi(st.chassis_follow_offset_rad + yaw_delta)
+            if st.target_mode == SLR_MODE_STAND:
+                st.target_mode = SLR_MODE_MOVE
+            yaw_dir = (1.0 if left else 0.0) - (1.0 if right else 0.0)
+            st.target_gimbal_yaw_rate_radps = yaw_dir * st.kb_yaw_rate_radps
+            st.target_gimbal_yaw_rad = _wrap_pi(st.target_gimbal_yaw_rad + yaw_dir * st.kb_yaw_rate_radps * dt_ui)
 
     @messages.handler
     def on_build_gui(self, event: messages.BuildGuiEvent) -> None:  # noqa: ARG002
@@ -796,7 +813,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             if st.keyboard_enabled:
                 imgui.TextColored(
                     imgui.Vec4(0.65, 0.85, 1.0, 1.0),
-                    "W/S: Move | A/D: Turn Gimbal | C: Spin | Space: Jump",
+                    "WASD: Move/Strafe | Arrows: Turn/Pitch | C: Spin | Space: Jump",
                 )
                 imgui.TextColored(
                     imgui.Vec4(0.65, 0.85, 1.0, 1.0),
@@ -804,7 +821,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 )
                 imgui.TextColored(
                     imgui.Vec4(0.65, 0.85, 1.0, 1.0),
-                    "Arrows: Free Gimbal | Up+Down / Left+Right: Recenter",
+                    "Up+Down / Left+Right: Recenter Pitch / Gimbal Yaw",
                 )
                 imgui.TextColored(
                     imgui.Vec4(0.65, 0.85, 1.0, 1.0),
@@ -843,6 +860,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                     imgui.TextColored(imgui.Vec4(1.0, 0.85, 0.3, 1.0), f"Cam: {st.cam_active_summary}")
 
             _, st.target_vx_mps = imgui.SliderFloat("Vx [m/s]", st.target_vx_mps, -2.20, 2.20, "%+.2f")
+            _, st.target_vy_mps = imgui.SliderFloat("Vy [m/s]", st.target_vy_mps, -2.20, 2.20, "%+.2f")
             if st.chassis_mode == SLR_CHASSIS_SPIN:
                 _, st.spin_rate_radps = imgui.SliderFloat(
                     "Spin Rate [rad/s]", st.spin_rate_radps, -5.00, 5.00, "%+.2f"
@@ -851,8 +869,9 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 _, st.target_yaw_rate_radps = imgui.SliderFloat(
                     "Yaw Rate [rad/s]", st.target_yaw_rate_radps, -4.50, 4.50, "%+.2f"
                 )
-            if imgui.Button("Stop (Vx=0, Wz=0)"):
+            if imgui.Button("Stop (Vx=0, Vy=0, Wz=0)"):
                 st.target_vx_mps = 0.0
+                st.target_vy_mps = 0.0
                 st.target_yaw_rate_radps = 0.0
                 if st.chassis_mode == SLR_CHASSIS_SPIN:
                     st.chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
