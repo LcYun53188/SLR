@@ -10,6 +10,10 @@ out/
 *.a
 *.so
 *.mjb
+*.elf
+*.hex
+*.bin
+*.map
 
 # Python / venv
 __pycache__/
