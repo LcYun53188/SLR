@@ -2,8 +2,8 @@
   "version": 4,
   "configurations": [
     {
-      "name": "STM32H723 (ARM GCC C++20)",
-      "compilerPath": "arm-none-eabi-g++",
+      "name": "STM32H723 (ARM GCC 14.3 C++20)",
+      "compilerPath": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/GNU-tools-for-STM32/bin/arm-none-eabi-g++.exe",
       "compilerArgs": [
         "-mcpu=cortex-m7",
         "-mfpu=fpv5-d16",

@@ -2,13 +2,17 @@
   "cmake.sourceDirectory": "${workspaceFolder}/software/slr_firmware",
   "cmake.useCMakePresets": "always",
   "cmake.configureOnOpen": false,
+  "cmake.cmakePath": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/CMake/bin/cmake.exe",
+  "cmake.environment": {
+    "PATH": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/CMake/bin;D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/Ninja/bin;D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/GNU-tools-for-STM32/bin;E:/Program/xpack-openocd-0.12.0-7/bin;${env:PATH}"
+  },
   "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
   "C_Cpp.default.cppStandard": "c++20",
   "C_Cpp.default.cStandard": "c11",
-  "cortex-debug.armToolchainPath": "",
-  "cortex-debug.openocdPath": "openocd",
+  "cortex-debug.armToolchainPath": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/GNU-tools-for-STM32/bin",
+  "cortex-debug.gdbPath": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/GNU-tools-for-STM32/bin/arm-none-eabi-gdb.exe",
+  "cortex-debug.openocdPath": "E:/Program/xpack-openocd-0.12.0-7/bin/openocd.exe",
   "cortex-debug.JLinkGDBServerPath": "JLinkGDBServerCL",
-  "cortex-debug.gdbPath": "arm-none-eabi-gdb",
   "files.associations": {
     "*.h": "cpp",
     "*.hpp": "cpp"

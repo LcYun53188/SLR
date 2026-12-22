@@ -8,6 +8,7 @@
       "request": "launch",
       "servertype": "openocd",
       "device": "STM32H723VG",
+      "svdFile": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H723.svd",
       "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
       "configFiles": [
         "${workspaceFolder}/software/slr_firmware/openocd/daplink_stm32h7.cfg"
@@ -23,6 +24,7 @@
       "request": "launch",
       "servertype": "openocd",
       "device": "STM32H723VG",
+      "svdFile": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H723.svd",
       "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
       "configFiles": [
         "${workspaceFolder}/software/slr_firmware/openocd/stlink_stm32h7.cfg"
@@ -39,6 +41,7 @@
       "servertype": "jlink",
       "interface": "swd",
       "device": "STM32H723VG",
+      "svdFile": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H723.svd",
       "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
       "runToEntryPoint": "main",
       "showDevDebugOutput": "none",
@@ -51,6 +54,7 @@
       "request": "launch",
       "servertype": "openocd",
       "device": "STM32H723VG",
+      "svdFile": "D:/Program Files/STMicroelectronics/STM32Cube/STM32CubeCLT_1.23.0/STMicroelectronics_CMSIS_SVD/STM32H723.svd",
       "executable": "${workspaceFolder}/software/slr_firmware/build/stm32-debug/slr_firmware.elf",
       "configFiles": [
         "${workspaceFolder}/software/slr_firmware/openocd/jlink_stm32h7.cfg"
