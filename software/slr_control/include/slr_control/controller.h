@@ -94,6 +94,7 @@ typedef struct {
     double slope_tau_ff_nm;
     double est_chassis_power_w;
     double power_scale;
+    double energy_buffer_j;
 
     /* Safety watchdog, fault latch & attitude debounce (Sim2Real hardening) */
     double last_sensor_ts_s;

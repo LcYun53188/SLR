@@ -610,6 +610,22 @@ int slr_balance_step(
         tp_l = tp_hip_lqr + t_split;
         tp_r = tp_hip_lqr - t_split;
 
+        /* Mechanical knee-stop soft cushion (strictly near hard stops so normal L0=[0.122,0.203] is untouched) */
+        if (!in_recovery) {
+            const double kn_lo = SLR_GEN_KNEE_MIN_RAD + 0.025;
+            const double kn_hi = SLR_GEN_KNEE_MAX_RAD - 0.010;
+            if (kin_l.q_knee_rad < kn_lo) {
+                f0_l += 160.0 * (kn_lo - kin_l.q_knee_rad) - 3.0 * slr_clamp(kin_l.dq_knee_radps, -5.0, 0.0);
+            } else if (kin_l.q_knee_rad > kn_hi) {
+                f0_l -= 160.0 * (kin_l.q_knee_rad - kn_hi) + 3.0 * slr_clamp(kin_l.dq_knee_radps, 0.0, 5.0);
+            }
+            if (kin_r.q_knee_rad < kn_lo) {
+                f0_r += 160.0 * (kn_lo - kin_r.q_knee_rad) - 3.0 * slr_clamp(kin_r.dq_knee_radps, -5.0, 0.0);
+            } else if (kin_r.q_knee_rad > kn_hi) {
+                f0_r -= 160.0 * (kin_r.q_knee_rad - kn_hi) + 3.0 * slr_clamp(kin_r.dq_knee_radps, 0.0, 5.0);
+            }
+        }
+
         /* Soft virtual-leg angle barrier (|phi0| > 0.85 rad): brake outward wheel kick & pull leg back */
         if (max_abs_phi0 > 0.85 && state->climb.phase == SLR_CLIMB_IDLE) {
             double s_phi = slr_clamp((max_abs_phi0 - 0.85) / 0.50, 0.0, 1.0);

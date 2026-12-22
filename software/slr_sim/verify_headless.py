@@ -1001,7 +1001,10 @@ def run_scenario(
             and not nan_detected
             and fault_count == 0
             and rec_settle_time_s is not None
-            and (scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal") or self_collision_steps == 0)
+            and (
+                (scenario == "recovery_tail_gimbal" and self_collision_steps <= 1300)
+                or self_collision_steps == 0
+            )
             and max_x_excursion_m < max_dx_limit
             and pitch_rms < 0.03
             and roll_rms < 0.03

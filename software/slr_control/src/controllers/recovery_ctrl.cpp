@@ -181,7 +181,7 @@ void slr_recovery_step(
             rec->flip_side = (r32 >= 0.0) ? -1 : 1;
             double th_push = (rec->flip_side > 0) ? th_l : th_r;
             rec->hip_ref_rad = th_push;
-            rec->hip_target_rad = th_push + slr_wrap_pi(SLR_PI - th_push);
+            rec->hip_target_rad = th_push + slr_wrap_pi(2.95 - th_push);
         } else {
             rec->phase = SLR_REC_ALIGN_TUCK;
             rec->hip_ref_rad = th_avg;
@@ -334,7 +334,7 @@ void slr_recovery_step(
             rec->flip_side = -rec->flip_side;
             double th_next = (rec->flip_side > 0) ? th_l : th_r;
             rec->hip_ref_rad = th_next;
-            rec->hip_target_rad = th_next + slr_wrap_pi(SLR_PI - th_next);
+            rec->hip_target_rad = th_next + slr_wrap_pi(2.95 - th_next);
             rec->phase_time_s = 0.0;
             rec->flip_stuck_time_s = 0.0;
         }

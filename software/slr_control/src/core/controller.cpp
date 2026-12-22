@@ -25,6 +25,7 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->slope_tau_ff_nm = 0.0;
     state->est_chassis_power_w = SLR_PWR_STATIC_W;
     state->power_scale = 1.0;
+    state->energy_buffer_j = 60.0;
 
     state->last_sensor_ts_s = 0.0;
     state->stale_sensor_time_s = 0.0;
