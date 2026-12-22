@@ -148,7 +148,10 @@ void slr_climb_step(
                             c->mount_confirm_ticks = 0u;
                         }
 
+                        int pitch_over_risk = (pitch_m > 0.58 && sensor->imu_gyro[1] > 3.5 &&
+                                               fn_sum < SLR_CLIMB_MOUNT_FN_BLOCK_N) ? 1 : 0;
                         if (c->mount_confirm_ticks >= SLR_CLIMB_MOUNT_CONFIRM_TICKS ||
+                            pitch_over_risk ||
                             (fabs(pitch_m) > 0.65 && fn_sum < SLR_CLIMB_MOUNT_FN_BLOCK_N)) {
                             enter_climb_retract(c, sensor, 1u);
                         }
@@ -231,12 +234,18 @@ void slr_climb_step(
                             &out_cmd->torque_nm[SLR_ACT_RIGHT_CRANK]);
 
                 if (c->auto_triggered) {
-                    /* Strictly non-negative forward wheel pull so tires roll ONTO the curb lip */
-                    double w_ref = 12.0; /* ~0.66 m/s */
-                    out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] =
-                        slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_LEFT_WHEEL]), 0.0, 0.90);
-                    out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] =
-                        slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_RIGHT_WHEEL]), 0.0, 0.90);
+                    if (pitch_r > 0.45 && sensor->imu_gyro[1] > 1.5) {
+                        /* Suppress forward wheel drive when pitching over rapidly */
+                        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+                        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+                    } else {
+                        /* Strictly non-negative forward wheel pull so tires roll ONTO the curb lip */
+                        double w_ref = 12.0; /* ~0.66 m/s */
+                        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] =
+                            slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_LEFT_WHEEL]), 0.0, 0.90);
+                        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] =
+                            slr_clamp(0.10 * (w_ref - sensor->joint_vel[SLR_ACT_RIGHT_WHEEL]), 0.0, 0.90);
+                    }
                 } else {
                     out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
                     out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = -0.05 * sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
@@ -283,7 +292,7 @@ void slr_climb_step(
             out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
         } else {
             SlrUserCommand stand_cmd = *eff_cmd;
-            int stand_pull_in = (c->auto_triggered && c->phase_time_s < 0.65) ? 1 : 0;
+            int stand_pull_in = (c->auto_triggered && c->phase_time_s < 0.55) ? 1 : 0;
             stand_cmd.chassis_mode = SLR_CHASSIS_INDEPENDENT;
             stand_cmd.target_vx_mps = stand_pull_in ? 0.40 : 0.0;
             stand_cmd.target_yaw_rate_radps = 0.0;

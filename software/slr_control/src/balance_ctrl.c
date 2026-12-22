@@ -57,6 +57,19 @@ int slr_balance_step(
         return 0;
     }
 
+    /* Hard virtual-leg angle guard: prevent 180-deg overhead leg windmilling / atan2 wrap */
+    double max_abs_phi0 = (fabs(kin_l.phi0_rad) > fabs(kin_r.phi0_rad))
+                              ? fabs(kin_l.phi0_rad)
+                              : fabs(kin_r.phi0_rad);
+    if (max_abs_phi0 > 1.35 && state->climb.phase == SLR_CLIMB_IDLE) {
+        state->stand_ref_latched = 0u;
+        if (!in_recovery) {
+            state->mode = SLR_MODE_SAFE_STOP;
+            out_cmd->fault_flags |= SLR_FAULT_ATTITUDE_LIMIT;
+        }
+        return 0;
+    }
+
     /* Update hardware-only state estimator (2-state KF + DLS measured-torque Fn) */
     slr_estimator_update(
         &state->est,
@@ -135,6 +148,10 @@ int slr_balance_step(
             target_vx = slr_clamp(user_cmd->target_vx_mps, -SLR_MAX_VX_MPS, SLR_MAX_VX_MPS);
             target_wz = slr_clamp(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS);
         }
+        /* Enforce safe curb-approach speed across all chassis modes (closed-loop enforced) */
+        if (state->climb.phase == SLR_CLIMB_MOUNT) {
+            target_vx = slr_clamp(target_vx, -1.20, 1.20);
+        }
     }
 
     double max_ax = spin_moving ? SLR_SPIN_MAX_AX_MPS2 : SLR_MAX_AX_MPS2;
@@ -156,7 +173,13 @@ int slr_balance_step(
         state->x0_m = x_est;
         x_err = 0.0;
     } else {
-        x_err = x_est - state->x0_m;
+        double raw_x_err = x_est - state->x0_m;
+        if (fabs(raw_x_err) > 0.40) {
+            /* Gently yield parking origin under large external shoves to prevent violent snap-back */
+            state->x0_m += (raw_x_err > 0.0) ? (raw_x_err - 0.40) : (raw_x_err + 0.40);
+            raw_x_err = slr_clamp(raw_x_err, -0.40, 0.40);
+        }
+        x_err = slr_clamp(raw_x_err, -0.35, 0.35);
     }
 
     /* Gentle quasi-static CoM balance trim (frozen during locomotion, yaw rotation, jump, or push transients) */
@@ -245,11 +268,15 @@ int slr_balance_step(
         );
     }
 
-    /* Anti-split coordination between left and right virtual leg angles */
+    /* Anti-split coordination between left and right virtual leg angles (clamped to preserve LQR balance) */
     const double kp_split = 25.0;
     const double kd_split = 1.5;
-    double t_split = kp_split * (kin_r.phi0_rad - kin_l.phi0_rad) +
-                     kd_split * (kin_r.dphi0_radps - kin_l.dphi0_radps);
+    double t_split = slr_clamp(
+        kp_split * (kin_r.phi0_rad - kin_l.phi0_rad) +
+        kd_split * (kin_r.dphi0_radps - kin_l.dphi0_radps),
+        -2.5,
+        2.5
+    );
 
     double f0_l, f0_r, tp_l, tp_r;
 
@@ -300,7 +327,7 @@ int slr_balance_step(
                 if (fabs(state->vx_cmd_mps) > 0.02) {
                     d_tau = 0.45 * slr_clamp(state->vx_cmd_mps - dx_est, -0.50, 0.50);
                 } else if (fabs(dx_est) < 0.25) {
-                    d_tau = -1.60 * slr_clamp(x_err, -0.15, 0.15) - 0.90 * slr_clamp(dx_est, -0.25, 0.25);
+                    d_tau = -2.00 * slr_clamp(x_err, -0.15, 0.15) - 1.05 * slr_clamp(dx_est, -0.25, 0.25);
                 }
             }
             state->slope_tau_ff_nm = slr_clamp(
@@ -323,7 +350,7 @@ int slr_balance_step(
         if (state->jump.phase == SLR_JUMP_CROUCH || state->jump.phase == SLR_JUMP_THRUST) {
             theta_jump_lean = slr_clamp(0.10 * jump_v_fwd, -0.14, 0.14);
         } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
-                   state->vx_cmd_mps > 0.10) {
+                   state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Once belly contacts curb, lean chassis forward to shove CoM solidly past curb edge */
             theta_jump_lean = 0.30;
         } else if (allow_move && !in_recovery && state->jump.phase == SLR_JUMP_IDLE &&
@@ -340,9 +367,20 @@ int slr_balance_step(
         }
 
         double dx_for_lqr = dx_est;
-        if (state->climb.phase == SLR_CLIMB_MOUNT || state->climb.phase == SLR_CLIMB_STAND) {
+        if (state->climb.phase == SLR_CLIMB_STAND) {
             /* Prevent wheel slip on step riser from injecting phantom high-speed LQR kicks */
             dx_for_lqr = slr_clamp(dx_est, -0.80, 0.80);
+        } else if (state->climb.phase == SLR_CLIMB_MOUNT) {
+            /* Keep riser-slip clamp when slipping/contacting or low-speed; cap runaway on long flat runs */
+            double abs_dx = fabs(dx_est);
+            if (fabs(state->vx_cmd_mps) <= 0.80 || state->est.slip_detected ||
+                state->climb.mount_confirm_ticks > 0u || abs_dx <= 1.25) {
+                dx_for_lqr = slr_clamp(dx_est, -0.80, 0.80);
+            } else {
+                double s_cap = slr_clamp((abs_dx - 1.25) / 0.15, 0.0, 1.0);
+                double dx_clamped = (dx_est >= 0.0) ? 0.80 : -0.80;
+                dx_for_lqr = dx_clamped + s_cap * (dx_est - dx_clamped);
+            }
         }
 
         double state_err[6];
@@ -370,7 +408,7 @@ int slr_balance_step(
             t_wheel_lqr += slr_clamp(0.55 * jump_v_fwd, -0.70, 0.70);
             tp_hip_lqr += 1.5 * dpitch;
         } else if (state->climb.phase == SLR_CLIMB_MOUNT && state->climb.mount_confirm_ticks >= 10u &&
-                   state->vx_cmd_mps > 0.10) {
+                   state->vx_cmd_mps > 0.10 && pitch < 0.45 && dpitch < 3.0) {
             /* Keep wheels pressing into curb riser while shoving belly onto platform */
             t_wheel_lqr += 0.45;
         }
@@ -389,12 +427,62 @@ int slr_balance_step(
             f0_l = f_ff + 700.0 * (0.215 - kin_l.l0_m) - 10.0 * kin_l.dl0_mps + boost_eff + df_roll;
             f0_r = f_ff + 700.0 * (0.215 - kin_r.l0_m) - 10.0 * kin_r.dl0_mps + boost_eff - df_roll;
         } else {
-            f0_l = f_ff + kp_l0 * (l0_ref - kin_l.l0_m) - kd_l0 * kin_l.dl0_mps + df_roll;
-            f0_r = f_ff + kp_l0 * (l0_ref - kin_r.l0_m) - kd_l0 * kin_r.dl0_mps - df_roll;
+            /*
+             * Adaptive common/differential leg-length decoupling:
+             * - On flat/banked ground (|l0_l - l0_r| <= 25 mm & |roll_err| <= 0.12 rad): keep full kp_l0 sync.
+             * - On asymmetric step-downs: smoothly relax differential leg stiffness (550 -> 100 N/m) and boost
+             *   roll damping so roll leveling adapts cleanly to 60..90 mm curb drops without fighting kp_l0.
+             */
+            double l0_diff = kin_l.l0_m - kin_r.l0_m;
+            double dl0_diff = kin_l.dl0_mps - kin_r.dl0_mps;
+            double roll_err_abs = fabs(roll_ref - roll);
+            double s_step_l0 = slr_clamp((fabs(l0_diff) - 0.025) / 0.030, 0.0, 1.0);
+            double s_step_r = slr_clamp((roll_err_abs - 0.12) / 0.12, 0.0, 1.0);
+            double s_asym = (s_step_l0 > s_step_r) ? s_step_l0 : s_step_r;
+
+            double kp_diff = kp_l0 + s_asym * (100.0 - kp_l0);
+            double kd_diff = kd_l0 + s_asym * (14.0 - kd_l0);
+            double df_roll_eff = df_roll + s_asym * (40.0 * (roll_ref - roll) - 4.0 * droll);
+
+            double f_avg = f_ff + kp_l0 * (l0_ref - l0_avg) - kd_l0 * dl0_avg;
+            double f_diff = -kp_diff * (0.5 * l0_diff) - kd_diff * (0.5 * dl0_diff);
+            f0_l = f_avg + df_roll_eff + f_diff;
+            f0_r = f_avg - df_roll_eff - f_diff;
+
+            /* Per-leg end-stop soft cushion during asymmetric step drops */
+            if (s_asym > 0.05) {
+                if (kin_l.l0_m > 0.200) {
+                    f0_l -= 600.0 * s_asym * (kin_l.l0_m - 0.200);
+                } else if (kin_l.l0_m < 0.118) {
+                    f0_l += 600.0 * s_asym * (0.118 - kin_l.l0_m);
+                }
+                if (kin_r.l0_m > 0.200) {
+                    f0_r -= 600.0 * s_asym * (kin_r.l0_m - 0.200);
+                } else if (kin_r.l0_m < 0.118) {
+                    f0_r += 600.0 * s_asym * (0.118 - kin_r.l0_m);
+                }
+            }
         }
 
         tp_l = tp_hip_lqr + t_split;
         tp_r = tp_hip_lqr - t_split;
+
+        /* Soft virtual-leg angle barrier (|phi0| > 0.85 rad): brake outward wheel kick & pull leg back */
+        if (max_abs_phi0 > 0.85 && state->climb.phase == SLR_CLIMB_IDLE) {
+            double s_phi = slr_clamp((max_abs_phi0 - 0.85) / 0.50, 0.0, 1.0);
+            double phi_avg = 0.5 * (kin_l.phi0_rad + kin_r.phi0_rad);
+            if ((phi_avg < -0.85 && t_wheel_lqr > 0.0) || (phi_avg > 0.85 && t_wheel_lqr < 0.0)) {
+                t_wheel_lqr *= (1.0 - s_phi);
+            }
+            if (fabs(kin_l.phi0_rad) > 0.85) {
+                double ex_l = (kin_l.phi0_rad > 0.0) ? (kin_l.phi0_rad - 0.85) : (kin_l.phi0_rad + 0.85);
+                tp_l += -18.0 * ex_l - 1.2 * s_phi * kin_l.dphi0_radps;
+            }
+            if (fabs(kin_r.phi0_rad) > 0.85) {
+                double ex_r = (kin_r.phi0_rad > 0.0) ? (kin_r.phi0_rad - 0.85) : (kin_r.phi0_rad + 0.85);
+                tp_r += -18.0 * ex_r - 1.2 * s_phi * kin_r.dphi0_radps;
+            }
+        }
 
         /* Yaw tracking via differential wheel torque */
         double t_yaw = 0.0;
@@ -419,8 +507,30 @@ int slr_balance_step(
             t_yaw = kp_yaw * yaw_err + kd_yaw * (state->yaw_rate_cmd_radps - dyaw);
         }
 
-        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = t_wheel_lqr - t_yaw;
-        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = t_wheel_lqr + t_yaw;
+        /* Balance-prioritized wheel torque allocation (preserve longitudinal balance under yaw saturation) */
+        double w_lim = SLR_TORQUE_LIMIT_NM[SLR_ACT_LEFT_WHEEL];
+        double tw_bal = slr_clamp(t_wheel_lqr, -w_lim, w_lim);
+        double yaw_headroom = w_lim - fabs(tw_bal);
+        double ty_eff = slr_clamp(t_yaw, -yaw_headroom, yaw_headroom);
+        double tau_wl = tw_bal - ty_eff;
+        double tau_wr = tw_bal + ty_eff;
+
+        /* Wheel anti-overspeed traction limiter (55..75 rad/s soft roll-off, prevents 300 rad/s slip runaway) */
+        double dq_wl = sensor->joint_vel[SLR_ACT_LEFT_WHEEL];
+        double dq_wr = sensor->joint_vel[SLR_ACT_RIGHT_WHEEL];
+        if (dq_wl > 55.0 && tau_wl > 0.0) {
+            tau_wl *= slr_clamp((75.0 - dq_wl) / 20.0, 0.0, 1.0);
+        } else if (dq_wl < -55.0 && tau_wl < 0.0) {
+            tau_wl *= slr_clamp((75.0 + dq_wl) / 20.0, 0.0, 1.0);
+        }
+        if (dq_wr > 55.0 && tau_wr > 0.0) {
+            tau_wr *= slr_clamp((75.0 - dq_wr) / 20.0, 0.0, 1.0);
+        } else if (dq_wr < -55.0 && tau_wr < 0.0) {
+            tau_wr *= slr_clamp((75.0 + dq_wr) / 20.0, 0.0, 1.0);
+        }
+
+        out_cmd->torque_nm[SLR_ACT_LEFT_WHEEL] = tau_wl;
+        out_cmd->torque_nm[SLR_ACT_RIGHT_WHEEL] = tau_wr;
     }
 
     /* Balance-prioritized 2x2 VMC torque projection (preserves tp_hip under saturation) */

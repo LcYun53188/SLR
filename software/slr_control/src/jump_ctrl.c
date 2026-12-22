@@ -168,8 +168,10 @@ void slr_jump_compute_airborne(
 
     if (j->phase == SLR_JUMP_AIRBORNE) {
         double w_pre = v_to / SLR_WHEEL_RADIUS_M;
-        double w_abs_l = sensor->joint_vel[SLR_ACT_LEFT_WHEEL] + dpitch + kin_l->dphi0_radps;
-        double w_abs_r = sensor->joint_vel[SLR_ACT_RIGHT_WHEEL] + dpitch + kin_r->dphi0_radps;
+        double w_abs_l = sensor->joint_vel[SLR_ACT_LEFT_WHEEL] + dpitch +
+                         sensor->joint_vel[SLR_ACT_LEFT_HIP] + kin_l->dq_knee_radps;
+        double w_abs_r = sensor->joint_vel[SLR_ACT_RIGHT_WHEEL] + dpitch +
+                         sensor->joint_vel[SLR_ACT_RIGHT_HIP] + kin_r->dq_knee_radps;
         double tau_rw = 2.0 * pitch + 0.25 * dpitch;
         *out_tau_wl = slr_clamp(tau_rw - 0.025 * (w_abs_l - w_pre), -1.6, 1.6);
         *out_tau_wr = slr_clamp(tau_rw - 0.025 * (w_abs_r - w_pre), -1.6, 1.6);
