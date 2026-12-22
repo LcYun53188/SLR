@@ -99,6 +99,7 @@ class SlrPanelState:
     gimbal_world_frame: bool = True
     jump_trigger: bool = False
     climb_trigger: bool = False
+    power_limit_w: float = 0.0  # <= 0 disables power limiting
     keyboard_enabled: bool = True
     numpad_camera_enabled: bool = True
     kb_vx_mps: float = 1.20
@@ -128,6 +129,8 @@ class SlrPanelState:
     jump_phase: int = SLR_JUMP_IDLE
     climb_phase: int = SLR_CLIMB_IDLE
     roll_bank_rad: float = 0.0
+    est_chassis_power_w: float = 0.0
+    power_scale: float = 1.0
     slope_tau_ff_nm: float = 0.0
     fault_flags: int = 0
     pitch_rad: float = 0.0
@@ -803,7 +806,7 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 )
                 imgui.TextColored(
                     imgui.Vec4(0.65, 0.85, 1.0, 1.0),
-                    "Hold R: Stand Up | Hold B + W: Mount Step (Release -> Stand)",
+                    "Hold R: Stand Up | Hold B + W: Climb Step (Release -> Cancel)",
                 )
                 if st.kb_active_summary:
                     imgui.TextColored(imgui.Vec4(1.0, 0.85, 0.3, 1.0), f"Keys: {st.kb_active_summary}")
@@ -895,6 +898,9 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
                 st.push_steps_remaining = 100
 
             _, st.delay_ms = imgui.SliderInt("CAN Delay [ms]", st.delay_ms, 0, 5, "%d")
+            _, st.power_limit_w = imgui.SliderFloat(
+                "Power Limit [W] (0=Off)", st.power_limit_w, 0.0, 150.0, "%.0f"
+            )
 
             imgui.Separator()
 
@@ -914,6 +920,14 @@ class SlrControlPanelPlugin(plugin.ViewerPlugin):
             imgui.Text(f"Chassis: {CHASSIS_MODE_NAMES.get(st.chassis_mode, '?')}  RelYaw: {st.gimbal_rel_yaw_rad:+.3f} rad")
             imgui.Text(f"Gimbal World Y/P: {st.gimbal_yaw_world_rad:+.3f} / {st.gimbal_pitch_world_rad:+.3f} rad")
             imgui.Text(f"Vx_est: {st.vx_est_mps:+.3f} m/s   SlopeFF: {st.slope_tau_ff_nm:+.3f} Nm")
+            if st.power_limit_w > 0.0:
+                p_ratio = min(1.0, max(0.0, st.est_chassis_power_w / st.power_limit_w))
+                imgui.ProgressBar(
+                    p_ratio,
+                    overlay=f"Power {st.est_chassis_power_w:.1f}/{st.power_limit_w:.0f} W (s={st.power_scale:.2f})",
+                )
+            else:
+                imgui.Text(f"Est Power: {st.est_chassis_power_w:.1f} W (Unlimited)")
             imgui.Text(f"Airborne: {'YES' if st.airborne else 'NO'}   Fn L/R: {st.fn_left_n:.1f} / {st.fn_right_n:.1f} N")
             imgui.Text(f"L0 L/R: {st.l0_left_mm:.1f} / {st.l0_right_mm:.1f} mm")
 

@@ -134,6 +134,7 @@ class SlrUserCommand(ctypes.Structure):
         ("jump_trigger", ctypes.c_uint8),
         ("chassis_follow_offset_rad", ctypes.c_double),
         ("climb_trigger", ctypes.c_uint8),
+        ("power_limit_w", ctypes.c_double),
     ]
 
 
@@ -189,6 +190,8 @@ class SlrControllerTelemetry(ctypes.Structure):
         ("vx_cmd_mps", ctypes.c_double),
         ("roll_bank_filt_rad", ctypes.c_double),
         ("slope_tau_ff_nm", ctypes.c_double),
+        ("est_chassis_power_w", ctypes.c_double),
+        ("power_scale", ctypes.c_double),
         ("est", SlrEstimatorState),
     ]
 

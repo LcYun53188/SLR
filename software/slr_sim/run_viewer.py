@@ -278,6 +278,7 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                     gimbal_world_frame = panel_state.gimbal_world_frame
                     jump_trigger = panel_state.jump_trigger
                     climb_trigger = panel_state.climb_trigger
+                    power_limit_w = panel_state.power_limit_w
                     demo_cycle = panel_state.demo_cycle
                     delay_ms = panel_state.delay_ms
                     push_force = panel_state.push_force_n
@@ -372,6 +373,7 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                 ucmd.jump_trigger = 1 if jump_trigger else 0
                 ucmd.chassis_follow_offset_rad = follow_offset
                 ucmd.climb_trigger = 1 if climb_trigger else 0
+                ucmd.power_limit_w = power_limit_w
 
                 applied_tau, raw_cmd = bridge.step(sensor, ucmd)
                 data.ctrl[:] = applied_tau
@@ -446,6 +448,8 @@ def run_studio(model, data, bridge: SlrControlBridge, args) -> int:
                         panel_state.climb_phase = int(bridge.state.climb_phase)
                         panel_state.roll_bank_rad = float(bridge.state.roll_bank_filt_rad)
                         panel_state.slope_tau_ff_nm = float(bridge.state.slope_tau_ff_nm)
+                        panel_state.est_chassis_power_w = float(bridge.state.est_chassis_power_w)
+                        panel_state.power_scale = float(bridge.state.power_scale)
                         gy_w, gp_w, _ = quat_wxyz_to_euler_zyx(sensor.gimbal_imu_quat)
                         if panel_state.active_mode == SLR_MODE_RECOVERY:
                             panel_state.target_l0_m = 0.135
