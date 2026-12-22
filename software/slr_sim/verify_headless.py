@@ -68,12 +68,15 @@ ALL_SCENARIOS = (
     "spin_move",
     "bank_turn",
     "terrain_slope",
+    "terrain_slope_jump",
     "terrain_washboard",
     "terrain_steps",
     "terrain_step_climb",
     "terrain_curb_60mm",
     "terrain_curb_90mm",
+    "terrain_curb_90mm_skew",
     "fallen_limp_hold_r",
+    "power_limit_cruise",
 )
 
 
@@ -229,14 +232,16 @@ def run_scenario(
     if duration_s is None:
         if scenario in ("recovery_supine", "recovery_side", "recovery_tail_gimbal"):
             duration_s = 8.0
-        elif scenario == "terrain_slope":
+        elif scenario in ("terrain_slope", "terrain_slope_jump"):
             duration_s = 7.5
         elif scenario == "fallen_limp_hold_r":
             duration_s = 8.0
         elif scenario in ("terrain_washboard", "terrain_steps"):
             duration_s = 6.5
-        elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm"):
-            duration_s = 8.5 if scenario in ("terrain_curb_60mm", "terrain_curb_90mm") else 8.0
+        elif scenario in ("terrain_step_climb", "terrain_curb_60mm", "terrain_curb_90mm", "terrain_curb_90mm_skew"):
+            duration_s = 9.0 if scenario == "terrain_curb_90mm_skew" else (
+                8.5 if scenario in ("terrain_curb_60mm", "terrain_curb_90mm") else 8.0
+            )
         elif scenario.startswith(("move_", "recovery_", "gimbal_", "follow_", "spin_", "bank_")):
             duration_s = 6.0
         elif scenario == "jump":
@@ -278,6 +283,16 @@ def run_scenario(
         mujoco.mj_resetDataKeyframe(model, data, 0)
         data.qpos[0] = 0.50
         data.qpos[1] = -5.60
+        mujoco.mj_forward(model, data)
+    elif scenario == "terrain_curb_90mm_skew":
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        data.qpos[0] = 0.50
+        data.qpos[1] = -5.85
+        yaw_skew = math.radians(20.0)
+        data.qpos[3] = math.cos(0.5 * yaw_skew)
+        data.qpos[4] = 0.0
+        data.qpos[5] = 0.0
+        data.qpos[6] = math.sin(0.5 * yaw_skew)
         mujoco.mj_forward(model, data)
     else:
         mujoco.mj_resetDataKeyframe(model, data, 0)
@@ -344,6 +359,8 @@ def run_scenario(
     n_valid = 0
 
     is_recovery = scenario.startswith("recovery_") or scenario == "fallen_limp_hold_r"
+    max_est_power_w = 0.0
+    min_power_scale = 1.0
     hold_r_limp_ok = True
     hold_r_abort_ok = True
     hold_r_settled_ticks = 0
@@ -361,6 +378,7 @@ def run_scenario(
         g_world = 0
         jump_trig = 0
         climb_trig = 0
+        power_limit_w = 0.0
 
         if scenario == "stand":
             if t < 1.8:
@@ -502,6 +520,17 @@ def run_scenario(
                 vx_ref = 0.8
             else:
                 vx_ref = 0.0
+        elif scenario == "terrain_slope_jump":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            if 0.4 <= t < 5.0:
+                vx_ref = 0.85
+            else:
+                vx_ref = 0.0
+            # Trigger mid-slope uphill jump and landing on the 12-deg ramp
+            if 2.1 <= t < 2.35:
+                jump_trig = 1
         elif scenario == "terrain_washboard":
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
@@ -519,20 +548,21 @@ def run_scenario(
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
             g_world = 1
-            if 0.3 <= t < 2.65:
-                # Hold B + W to raise legs & mount chassis onto 35mm step
+            l0_ref = 0.200
+            if 0.3 <= t < 3.5:
+                # Hold B + W to climb 35mm -> 70mm steps at operator leg length (0.200 m)
                 climb_trig = 1
                 vx_ref = 0.45
             else:
-                # Release B: max-clearance tuck -> swing under chassis -> soft-blend stand
+                # Release B -> cancel / release climb logic
                 climb_trig = 0
                 vx_ref = 0.0
         elif scenario == "terrain_curb_60mm":
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
             g_world = 1
-            if 0.3 <= t < 2.55:
-                # Hold B + W at 1.0 m/s into 60mm curb -> auto-mount triggers retract & stand (no recovery)
+            # Keep default l0_ref = 0.175 m (verify Plan B climbs 60mm without forcing 0.202m)
+            if 0.3 <= t < 2.8:
                 climb_trig = 1
                 vx_ref = 1.00
             else:
@@ -542,12 +572,34 @@ def run_scenario(
             mode = SLR_MODE_MOVE
             chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
             g_world = 1
-            if 0.3 <= t < 3.5:
-                # Hold B + W at 1.0 m/s into 90mm curb -> auto-mount + 2-stage retract + stand pull-in
+            l0_ref = 0.200
+            if 0.3 <= t < 3.0:
+                # Hold B + W at 1.0 m/s into 90mm curb with operator leg length 0.200 m (clamped to 0.195 m compliance cap)
                 climb_trig = 1
                 vx_ref = 1.00
             else:
                 climb_trig = 0
+                vx_ref = 0.0
+        elif scenario == "terrain_curb_90mm_skew":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_INDEPENDENT
+            g_world = 0
+            l0_ref = 0.200
+            if 0.3 <= t < 3.5:
+                # Approach 90mm curb at +20 deg yaw skew with B + W and operator leg length 0.200 m
+                climb_trig = 1
+                vx_ref = 1.00
+            else:
+                climb_trig = 0
+                vx_ref = 0.0
+        elif scenario == "power_limit_cruise":
+            mode = SLR_MODE_MOVE
+            chassis_mode = SLR_CHASSIS_FOLLOW_GIMBAL
+            g_world = 1
+            power_limit_w = 45.0
+            if 0.5 <= t < 3.2:
+                vx_ref = 1.80
+            else:
                 vx_ref = 0.0
 
         data.xfrc_applied[base_id, :] = 0.0
@@ -568,8 +620,13 @@ def run_scenario(
         ucmd.jump_trigger = jump_trig
         ucmd.chassis_follow_offset_rad = 0.0
         ucmd.climb_trigger = climb_trig
+        ucmd.power_limit_w = power_limit_w
 
         applied_tau, raw_cmd = bridge.step(sensor, ucmd)
+        if float(bridge.state.est_chassis_power_w) > max_est_power_w:
+            max_est_power_w = float(bridge.state.est_chassis_power_w)
+        if float(bridge.state.power_scale) < min_power_scale:
+            min_power_scale = float(bridge.state.power_scale)
         if scenario == "fallen_limp_hold_r":
             if t < 0.78 and (raw_cmd.active_mode != 0 or float(np.max(np.abs(applied_tau))) > 1e-6):
                 hold_r_limp_ok = False
@@ -653,6 +710,7 @@ def run_scenario(
             and (scenario != "terrain_step_climb" or t >= 6.5)
             and (scenario != "terrain_curb_60mm" or t >= 3.5)
             and (scenario != "terrain_curb_90mm" or t >= 3.5)
+            and (scenario != "terrain_curb_90mm_skew" or t >= 4.5)
         )
         if check_fall:
             chassis_hit_floor = False
@@ -693,6 +751,8 @@ def run_scenario(
             ss_mask = t_h >= (rec_settle_time_s + 0.8)
         else:
             ss_mask = t_h >= (duration_s - 1.0)
+    elif scenario == "power_limit_cruise":
+        ss_mask = t_h >= 0.8
     elif scenario in ("move_cruise", "move_delay_2ms"):
         ss_mask = ((t_h >= 1.5) & (t_h < 3.0)) | (t_h >= 4.5)
     elif scenario == "move_turn":
@@ -968,6 +1028,18 @@ def run_scenario(
             and roll_rms < 0.05
             and max_loop_overall < 0.85
         )
+    elif scenario == "terrain_slope_jump":
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and airborne_ticks >= 30
+            and final_z_m > 0.35
+            and pitch_rms < 0.12
+            and roll_rms < 0.08
+            and max_loop_overall < 1.20
+        )
     elif scenario == "terrain_washboard":
         wb_dx_m = float(x_h[-1] - x_start)
         passed = (
@@ -1028,6 +1100,32 @@ def run_scenario(
             and final_z_m > 0.18
             and post_pitch_rms < 0.04
             and max_loop_overall < 1.50
+        )
+    elif scenario == "terrain_curb_90mm_skew":
+        post_mask = t_h >= 5.0
+        post_pitch_rms = float(np.sqrt(np.mean(pitch_h[post_mask] ** 2))) if np.any(post_mask) else 99.0
+        final_x_m = float(x_h[-1])
+        final_z_m = float(base_z_hist[n_valid - 1])
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and final_x_m > 1.65
+            and final_z_m > 0.18
+            and post_pitch_rms < 0.05
+            and max_loop_overall < 1.50
+        )
+    elif scenario == "power_limit_cruise":
+        passed = (
+            survived
+            and not nan_detected
+            and fault_count == 0
+            and max_est_power_w <= 46.0
+            and min_power_scale < 0.95
+            and max_x_excursion_m > 1.50
+            and pitch_rms < 0.10
+            and roll_rms < 0.05
+            and max_loop_overall < 0.80
         )
     elif scenario in ("move_cruise", "move_delay_2ms"):
         passed = (
@@ -1150,6 +1248,9 @@ def run_scenario(
     if scenario == "terrain_slope":
         rep["slope_hold_drift_m"] = round(slope_hold_drift_m, 4)
         rep["final_base_z_m"] = round(final_z_m, 4)
+    if scenario == "terrain_slope_jump":
+        rep["final_base_z_m"] = round(final_z_m, 4)
+        rep["airborne_ticks"] = int(airborne_ticks)
     if scenario == "terrain_washboard":
         rep["washboard_dx_m"] = round(wb_dx_m, 4)
     if scenario == "terrain_steps":
@@ -1157,6 +1258,9 @@ def run_scenario(
     if scenario == "terrain_step_climb":
         rep["climb_final_x_m"] = round(final_x_m, 4)
         rep["climb_post_pitch_rms_rad"] = round(post_pitch_rms, 5)
+    if scenario == "power_limit_cruise":
+        rep["max_est_power_w"] = round(max_est_power_w, 2)
+        rep["min_power_scale"] = round(min_power_scale, 4)
     if scenario == "fallen_limp_hold_r":
         rep["fallen_limp_zero_torque_ok"] = hold_r_limp_ok
         rep["early_release_limp_ok"] = hold_r_abort_ok
