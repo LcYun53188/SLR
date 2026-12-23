@@ -110,6 +110,7 @@ typedef struct {
     double x_kf_m;
     double prev_x_enc_m;
     uint8_t gimbal_protect_latched;
+    int8_t strafe_dir_latch; /* 0: centered/unlocked, +1: locked left (+Y as fwd), -1: locked right (-Y as fwd) */
 
     /* Modular sub-controller states */
     SlrEstimatorState est;

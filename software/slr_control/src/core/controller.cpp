@@ -40,6 +40,7 @@ static void reset_internal_refs(SlrControllerState* state) {
     state->x_kf_m = 0.0;
     state->prev_x_enc_m = 0.0;
     state->gimbal_protect_latched = 0u;
+    state->strafe_dir_latch = 0;
 
     slr_estimator_reset(&state->est);
     slr_leso_reset(&state->leso);

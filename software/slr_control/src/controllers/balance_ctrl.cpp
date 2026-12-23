@@ -149,18 +149,26 @@ int slr_balance_step(
             /* Strict right-handed projection from gimbal horizontal frame (+X fwd, +Y left) onto chassis +X */
             target_vx = vx_raw * cos(base_follow_err) - vy_raw * sin(base_follow_err);
             if (fabs(vy_raw) > 0.05) {
-                /* Nearest-quadrant alignment (Reborn style) so lateral A/D strafing turns wheels into motion */
-                double v_dir = atan2(vy_raw, vx_raw);
-                double err_v = slr_wrap_pi(base_follow_err + v_dir);
-                if (err_v > 0.5 * SLR_PI) {
-                    err_v -= SLR_PI;
-                } else if (err_v < -0.5 * SLR_PI) {
-                    err_v += SLR_PI;
+                /* First-pressed direction latch:
+                 * - When centered (latch == 0), lock chassis +X to whichever side (A:+1 / D:-1) is pressed first.
+                 * - Before returning to center (|base_follow_err| <= 0.15 rad), reversing A<->D keeps the locked
+                 *   chassis heading (reversing wheel direction instead of flipping 180 deg). */
+                if (state->strafe_dir_latch == 0) {
+                    state->strafe_dir_latch = (vy_raw > 0.0) ? 1 : -1;
                 }
-                follow_err = err_v;
+                double v_dir = atan2(vy_raw, vx_raw);
+                if ((state->strafe_dir_latch > 0 && v_dir < 0.0) ||
+                    (state->strafe_dir_latch < 0 && v_dir > 0.0)) {
+                    v_dir = slr_wrap_pi(v_dir + SLR_PI);
+                }
+                follow_err = slr_wrap_pi(base_follow_err + v_dir);
+            } else if (fabs(base_follow_err) <= 0.15) {
+                /* Centered with no lateral key pressed -> unlock for next A/D choice */
+                state->strafe_dir_latch = 0;
             }
             target_wz = 0.0;
         } else if (c_mode == SLR_CHASSIS_SPIN) {
+            state->strafe_dir_latch = 0;
             if (fabs(user_cmd->target_yaw_rate_radps) > 0.1) {
                 target_wz = slr_clamp(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS);
             } else {
@@ -180,6 +188,7 @@ int slr_balance_step(
                 target_vx = 0.0;
             }
         } else {
+            state->strafe_dir_latch = 0;
             target_vx = vx_raw;
             target_wz = slr_clamp(user_cmd->target_yaw_rate_radps, -SLR_MAX_YAW_RATE_RADPS, SLR_MAX_YAW_RATE_RADPS);
         }
@@ -187,6 +196,8 @@ int slr_balance_step(
         if (state->climb.phase == SLR_CLIMB_MOUNT) {
             target_vx = slr_clamp(target_vx, -1.20, 1.20);
         }
+    } else {
+        state->strafe_dir_latch = 0;
     }
 
     double max_ax = spin_moving ? SLR_SPIN_MAX_AX_MPS2 : SLR_MAX_AX_MPS2;
